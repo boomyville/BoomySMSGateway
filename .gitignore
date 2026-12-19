@@ -1,0 +1,4 @@
+# Gradle generated files
+.gradle/
+**/.gradle/
+**/build/

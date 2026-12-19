@@ -137,7 +137,7 @@ class MainActivity : Activity() {
     private fun edit(hintText: String) = EditText(this).apply {
         hint = hintText
         textSize = 16f
-        singleLine = false
+        setSingleLine(false)
         setPadding(dp(10), dp(8), dp(10), dp(8))
     }
 
