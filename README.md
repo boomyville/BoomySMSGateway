@@ -1,4 +1,4 @@
-# Boomy SMS Gateway — Android test app (v1)
+# Boomy SMS Gateway — Android test app (v0.2)
 
 This is the first, standalone Android diagnostic app for testing SMS sending from an Android phone. It is **not connected to the Boomy Appointments server yet** and does not send appointment reminders automatically.
 
@@ -8,6 +8,8 @@ This is the first, standalone Android diagnostic app for testing SMS sending fro
 - Save nicknames and numbers in a small, private, on-device address book.
 - Select a saved contact.
 - Choose a sample template or write a custom message.
+- **Dual SIM:** if the phone has two active SIMs, choose whether to send from SIM 1, SIM 2, the last used SIM or the default SIM. The choice only appears on dual-SIM phones and needs the Phone permission (the app asks via a button). SIM 1 / SIM 2 never fall back to the other SIM: if the chosen SIM is unavailable the send fails and is logged.
+- **Scheduled messages:** pick a saved contact, write or choose a template (`{name}` is replaced with the contact's nickname), choose once / hourly / daily / weekly and a first-send time. Each send creates a notification and a log entry. Schedules can be paused, resumed, sent immediately or deleted, and are re-armed after a reboot.
 - Test three sending paths:
   1. **Direct SMS** — uses Android `SmsManager` (requires SMS permission).
   2. **Long/multipart SMS** — splits longer text into SMS segments.
@@ -43,7 +45,9 @@ The workflow also runs automatically when files under `android-sms-gateway/` or 
 - No server URL, API key, customer list, or appointment data is included.
 - Saved contacts and diagnostic logs remain in this app's private local storage.
 - Logs mask phone numbers and do not include message bodies.
-- This build has no background service, no automatic sending, and no integration with the live booking system.
+- Scheduled sends run from Android alarms. If the phone is off at the scheduled time the run is skipped, not sent late. Without the "alarms & reminders" permission Android may deliver sends a few minutes late.
+- Contacts without a nickname cannot be used with `{name}` templates, so the app never sends a masked number as a name.
+- This build has no server integration yet: no appointment API reading and no remote (PHP/OTP) trigger.
 
 ## Project layout
 
@@ -57,4 +61,8 @@ android-sms-gateway/
   app/src/main/AndroidManifest.xml
   app/src/main/java/au/com/boomy/smsgateway/MainActivity.kt
   app/src/main/java/au/com/boomy/smsgateway/SmsStatusReceiver.kt
+  app/src/main/java/au/com/boomy/smsgateway/SmsSender.kt      (SIM selection + sending, UI-free)
+  app/src/main/java/au/com/boomy/smsgateway/Schedule.kt       (schedules, alarms, notifications, boot receiver)
+  app/src/main/java/au/com/boomy/smsgateway/ContactBook.kt    (contact lookup, {name} templates)
+  app/src/main/java/au/com/boomy/smsgateway/GatewayLog.kt     (shared log)
 ```

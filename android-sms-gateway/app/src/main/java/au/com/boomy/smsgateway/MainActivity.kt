@@ -2,16 +2,17 @@ package au.com.boomy.smsgateway
 
 import android.Manifest
 import android.app.Activity
-import android.app.PendingIntent
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.telephony.SmsManager
-import android.util.Log
+import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -26,8 +27,10 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
@@ -40,11 +43,19 @@ class MainActivity : Activity() {
     private lateinit var templateSpinner: Spinner
     private lateinit var messageInput: EditText
     private lateinit var logView: TextView
+    private lateinit var simStatus: TextView
+    private lateinit var simPermissionButton: Button
+    private lateinit var simSpinner: Spinner
+    private lateinit var frequencySpinner: Spinner
+    private lateinit var startButton: Button
+    private lateinit var scheduleList: LinearLayout
+    private var scheduleStart: Calendar = defaultStart()
 
     private val templates = listOf(
         "Choose a template…",
         "Boomy test: this is a test SMS. No action is required.",
         "Appointment reminder: this is a test reminder for your upcoming appointment.",
+        "Hello {name}, this is a message from Boomy.",
         "Custom message"
     )
 
@@ -58,6 +69,8 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::logView.isInitialized) refreshLogs()
+        if (::simStatus.isInitialized) refreshSimSection()
+        if (::scheduleList.isInitialized) refreshSchedules()
     }
 
     private fun buildScreen() {
@@ -70,7 +83,7 @@ class MainActivity : Activity() {
         setContentView(scroll)
 
         page.addView(text("Boomy SMS Gateway", 24f, true))
-        page.addView(text("Diagnostic build 0.1.0 · Manual testing only", 13f))
+        page.addView(text("Diagnostic build 0.2.0 · Manual testing and scheduled messages", 13f))
         page.addView(text("Recipient", 17f, true))
         numberInput = edit("Mobile number, e.g. +61412345678")
         page.addView(numberInput)
@@ -97,9 +110,44 @@ class MainActivity : Activity() {
             }
         })
 
+        page.addView(text("Send from SIM", 17f, true))
+        simStatus = text("", 12f)
+        page.addView(simStatus)
+        simPermissionButton = button("Detect SIMs (allow Phone permission)") {
+            requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), REQUEST_PHONE)
+        }
+        page.addView(simPermissionButton)
+        simSpinner = Spinner(this)
+        simSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, SimChoice.entries.map { it.label })
+        simSpinner.setSelection(SimChoice.fromName(prefs.getString("sim_choice", null)).ordinal)
+        simSpinner.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                prefs.edit().putString("sim_choice", SimChoice.entries[position].name).apply()
+            }
+        })
+        page.addView(simSpinner)
+        refreshSimSection()
+
         page.addView(button("Send direct SMS (SmsManager)") { sendDirect(multipart = false) })
         page.addView(button("Send multipart SMS (long message)") { sendDirect(multipart = true) })
         page.addView(button("Open SMS app (you press Send)") { openSmsApp() })
+
+        page.addView(text("Scheduled messages", 17f, true))
+        page.addView(text(
+            "Uses the saved contact chosen above and the message box as the template. {name} is replaced with the contact's nickname. Each send creates a notification and a log entry.",
+            12f
+        ))
+        frequencySpinner = Spinner(this)
+        frequencySpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, Frequency.entries.map { it.label })
+        page.addView(frequencySpinner)
+        startButton = button("") { pickStart() }
+        page.addView(startButton)
+        updateStartButton()
+        page.addView(button("Add schedule") { addSchedule() })
+        scheduleList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        page.addView(scheduleList)
+        refreshSchedules()
 
         page.addView(text("Internet diagnostics", 17f, true))
         page.addView(button("Test HTTPS access to Google") { testInternet() })
@@ -149,12 +197,9 @@ class MainActivity : Activity() {
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
 
-    private fun normaliseNumber(value: String): String = value.trim().replace(" ", "").replace("-", "").replace("(", "").replace(")", "")
+    private fun normaliseNumber(value: String): String = ContactBook.normalise(value)
 
-    private fun masked(value: String): String {
-        val n = normaliseNumber(value)
-        return if (n.length <= 4) "****" else "${n.take(3)}•••${n.takeLast(3)}"
-    }
+    private fun masked(value: String): String = ContactBook.masked(value)
 
     private fun saveContact() {
         val number = normaliseNumber(numberInput.text.toString())
@@ -224,36 +269,185 @@ class MainActivity : Activity() {
             return
         }
 
-        try {
-            @Suppress("DEPRECATION")
-            val manager = SmsManager.getDefault()
-            val parts = if (multipart) manager.divideMessage(body) else arrayListOf(body)
-            val callbacks = ArrayList<PendingIntent>()
-            parts.forEachIndexed { index, _ ->
-                val intent = Intent(this, SmsStatusReceiver::class.java).setAction("au.com.boomy.smsgateway.SMS_SENT_$index")
-                callbacks.add(
-                    PendingIntent.getBroadcast(
-                        this,
-                        (System.currentTimeMillis() % Int.MAX_VALUE).toInt() + index,
-                        intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                )
-            }
-            if (parts.size > 1 || multipart) {
-                manager.sendMultipartTextMessage(number, null, parts, callbacks, null)
-            } else {
-                manager.sendTextMessage(number, null, body, callbacks.first(), null)
-            }
-            appendLog("SMS request submitted via ${if (parts.size > 1 || multipart) "multipart SmsManager" else "SmsManager"} to ${masked(number)} (${parts.size} segment(s)); waiting for Android callback")
+        val name = ContactBook.realName(this, number) ?: nicknameInput.text.toString().trim().ifBlank { null }
+        if (MessageTemplate.usesName(body) && name == null) {
+            toast("The message uses {name}; enter a nickname or choose a saved contact with one")
+            return
+        }
+        val finalBody = MessageTemplate.render(body, name.orEmpty())
+
+        val result = SmsSender.send(
+            this,
+            number,
+            finalBody,
+            currentSimChoice(),
+            if (multipart) SendMode.MULTIPART else SendMode.SINGLE_PART
+        )
+        if (result.ok) {
+            appendLog("SMS request submitted via ${if (multipart || result.segments > 1) "multipart SmsManager" else "SmsManager"} on ${result.simLabel} to ${masked(number)} (${result.segments} segment(s)); waiting for Android callback")
             toast("SMS request submitted; check diagnostics")
-        } catch (e: SecurityException) {
-            appendLog("SMS permission/security failure: ${e.javaClass.simpleName}: ${e.message}")
-            toast("Android blocked SMS sending; see log")
-        } catch (e: Exception) {
-            appendLog("SMS send exception: ${e.javaClass.simpleName}: ${e.message}")
+        } else {
+            appendLog("SMS send failed on ${result.simLabel}: ${result.error}")
             toast("SMS send failed; see log")
         }
+    }
+
+    private fun currentSimChoice(): SimChoice =
+        if (SimHelper.isDualSim(this)) SimChoice.fromName(prefs.getString("sim_choice", null)) else SimChoice.DEFAULT
+
+    private fun refreshSimSection() {
+        val granted = SimHelper.hasPhoneStatePermission(this)
+        val sims = SimHelper.activeSims(this)
+        simPermissionButton.visibility = if (granted) View.GONE else View.VISIBLE
+        simSpinner.visibility = if (sims.size >= 2) View.VISIBLE else View.GONE
+        simStatus.text = when {
+            !granted -> "Allow Phone permission to detect a second SIM. Until then messages use the default SIM."
+            sims.size >= 2 -> "Dual SIM detected: ${sims.joinToString(" · ") { it.label }}. Choose which SIM sends."
+            sims.size == 1 -> "One active SIM detected (${sims[0].label}); it will be used."
+            else -> "No active SIM detected."
+        }
+    }
+
+    private fun defaultStart(): Calendar = Calendar.getInstance().apply {
+        add(Calendar.MINUTE, 5)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+
+    private fun formatTime(millis: Long): String =
+        SimpleDateFormat("EEE d MMM yyyy HH:mm", Locale.getDefault()).format(Date(millis))
+
+    private fun updateStartButton() {
+        startButton.text = "First send: ${formatTime(scheduleStart.timeInMillis)} (tap to change)"
+    }
+
+    private fun pickStart() {
+        val c = scheduleStart
+        DatePickerDialog(this, { _, year, month, day ->
+            TimePickerDialog(this, { _, hour, minute ->
+                scheduleStart = Calendar.getInstance().apply {
+                    set(year, month, day, hour, minute, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                updateStartButton()
+            }, c.get(Calendar.HOUR_OF_DAY), c.get(Calendar.MINUTE), true).show()
+        }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH)).show()
+    }
+
+    private fun addSchedule() {
+        val index = contactSpinner.selectedItemPosition - 1
+        val contacts = readContacts()
+        if (index < 0 || index >= contacts.length()) {
+            toast("Choose a saved contact above first")
+            return
+        }
+        val number = contacts.optJSONObject(index)?.optString("number").orEmpty()
+        val template = currentMessage()
+        if (number.isBlank() || template.isBlank()) {
+            toast("Choose a contact and enter a message or template")
+            return
+        }
+        val name = ContactBook.realName(this, number)
+        if (MessageTemplate.usesName(template) && name == null) {
+            toast("This contact has no nickname for {name}. Save it with a nickname first")
+            return
+        }
+
+        val missing = mutableListOf<String>()
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) missing.add(Manifest.permission.SEND_SMS)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (missing.isNotEmpty()) {
+            appendLog("Requesting permissions needed for scheduled messages (SMS, notifications)")
+            requestPermissions(missing.toTypedArray(), REQUEST_SCHEDULE)
+            toast("Allow the permissions, then tap Add schedule again")
+            return
+        }
+
+        val frequency = Frequency.entries[frequencySpinner.selectedItemPosition]
+        val now = System.currentTimeMillis()
+        var first = scheduleStart.timeInMillis
+        if (first <= now) {
+            first = frequency.nextAfter(first, now) ?: run {
+                toast("Pick a first-send time in the future")
+                return
+            }
+        }
+
+        val schedule = Schedule(
+            id = UUID.randomUUID().toString(),
+            number = number,
+            nickname = name.orEmpty(),
+            template = template,
+            sim = currentSimChoice(),
+            frequency = frequency,
+            nextRun = first,
+            enabled = true
+        )
+        ScheduleStore.upsert(this, schedule)
+        Scheduler.arm(this, schedule)
+        appendLog("Scheduled ${frequency.label.lowercase(Locale.getDefault())} message to ${masked(number)} on ${schedule.sim.label}; first send ${formatTime(first)}")
+        if (!Scheduler.canScheduleExact(this)) {
+            appendLog("Exact alarms are not allowed for this app; scheduled sends may arrive a few minutes late")
+        }
+        refreshSchedules()
+        toast("Schedule added")
+    }
+
+    private fun refreshSchedules() {
+        scheduleList.removeAllViews()
+        val schedules = ScheduleStore.all(this)
+        if (schedules.isEmpty()) {
+            scheduleList.addView(text("No scheduled messages yet.", 12f))
+            return
+        }
+        for (s in schedules) {
+            val state = when {
+                s.enabled -> "Next: ${formatTime(s.nextRun)}"
+                s.frequency == Frequency.ONCE && s.lastRun > 0 -> "Finished"
+                else -> "Paused"
+            }
+            val last = if (s.lastRun > 0) "\nLast: ${formatTime(s.lastRun)} · ${s.lastStatus}" else ""
+            scheduleList.addView(text(
+                "${s.nickname.ifBlank { masked(s.number) }} (${masked(s.number)}) · ${s.frequency.label} · ${s.sim.label}\n\"${s.template}\"\n$state$last",
+                13f
+            ))
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val weight = { LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+            row.addView(button(if (s.enabled) "Pause" else "Resume") { toggleSchedule(s.id) }, weight())
+            row.addView(button("Send now") {
+                Scheduler.run(this, s.id, manual = true)
+                refreshLogs()
+                refreshSchedules()
+            }, weight())
+            row.addView(button("Delete") {
+                Scheduler.cancel(this, s.id)
+                ScheduleStore.remove(this, s.id)
+                appendLog("Deleted schedule for ${masked(s.number)}")
+                refreshSchedules()
+            }, weight())
+            scheduleList.addView(row)
+        }
+    }
+
+    private fun toggleSchedule(id: String) {
+        val current = ScheduleStore.get(this, id) ?: return
+        val now = System.currentTimeMillis()
+        val updated = if (current.enabled) {
+            current.copy(enabled = false)
+        } else {
+            val next = if (current.nextRun > now) current.nextRun else current.frequency.nextAfter(current.nextRun, now)
+            if (next == null) {
+                toast("That time has passed. Delete it and add a new schedule")
+                return
+            }
+            current.copy(enabled = true, nextRun = next)
+        }
+        ScheduleStore.upsert(this, updated)
+        Scheduler.arm(this, updated)
+        appendLog("${if (updated.enabled) "Resumed" else "Paused"} schedule for ${masked(updated.number)}")
+        refreshSchedules()
     }
 
     private fun openSmsApp() {
@@ -303,11 +497,7 @@ class MainActivity : Activity() {
     }
 
     private fun appendLog(message: String) {
-        val stamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date())
-        val line = "$stamp | $message"
-        Log.i("BoomySmsGateway", line)
-        val old = prefs.getString("logs", "").orEmpty()
-        prefs.edit().putString("logs", (old + line + "\n").takeLast(24000)).apply()
+        GatewayLog.append(this, message)
         if (::logView.isInitialized) refreshLogs()
     }
 
@@ -325,6 +515,18 @@ class MainActivity : Activity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_PHONE) {
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            appendLog(if (granted) "Phone permission granted; SIM detection enabled" else "Phone permission denied; messages will use the default SIM")
+            refreshSimSection()
+        }
+        if (requestCode == REQUEST_SCHEDULE) {
+            val allGranted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            appendLog(
+                if (allGranted) "Scheduling permissions granted. Tap Add schedule again."
+                else "Some scheduling permissions were denied. SMS permission is required to send; without notification permission sends still happen but no notification is shown."
+            )
+        }
         if (requestCode == REQUEST_SMS) {
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
                 appendLog("Android granted SEND_SMS permission. Tap the direct SMS button again to send.")
@@ -343,5 +545,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_SMS = 4102
+        private const val REQUEST_PHONE = 4103
+        private const val REQUEST_SCHEDULE = 4104
     }
 }
