@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -16,6 +17,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -30,6 +32,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 import java.util.concurrent.Executors
 
@@ -49,6 +52,14 @@ class MainActivity : Activity() {
     private lateinit var frequencySpinner: Spinner
     private lateinit var startButton: Button
     private lateinit var scheduleList: LinearLayout
+    private lateinit var reliabilityStatus: TextView
+    private lateinit var exactAlarmButton: Button
+    private lateinit var batteryButton: Button
+    private lateinit var notificationButton: Button
+    private lateinit var sendWindowSummary: TextView
+    private lateinit var sendWindowFrom: Button
+    private lateinit var sendWindowUntil: Button
+    private var sendWindow = SendWindowSettings()
     private var scheduleStart: Calendar = defaultStart()
 
     private val templates = listOf(
@@ -71,6 +82,11 @@ class MainActivity : Activity() {
         if (::logView.isInitialized) refreshLogs()
         if (::simStatus.isInitialized) refreshSimSection()
         if (::scheduleList.isInitialized) refreshSchedules()
+        if (::reliabilityStatus.isInitialized) {
+            // The user may just have returned from a system settings screen.
+            refreshReliability()
+            Scheduler.rearmUpcoming(this)
+        }
     }
 
     private fun buildScreen() {
@@ -83,7 +99,7 @@ class MainActivity : Activity() {
         setContentView(scroll)
 
         page.addView(text("Boomy SMS Gateway", 24f, true))
-        page.addView(text("Diagnostic build 0.2.0 · Manual testing and scheduled messages", 13f))
+        page.addView(text("Diagnostic build 0.3.0 · Manual testing and scheduled messages", 13f))
         page.addView(text("Recipient", 17f, true))
         numberInput = edit("Mobile number, e.g. +61412345678")
         page.addView(numberInput)
@@ -132,6 +148,25 @@ class MainActivity : Activity() {
         page.addView(button("Send direct SMS (SmsManager)") { sendDirect(multipart = false) })
         page.addView(button("Send multipart SMS (long message)") { sendDirect(multipart = true) })
         page.addView(button("Open SMS app (you press Send)") { openSmsApp() })
+
+        page.addView(text("Reliable scheduling", 17f, true))
+        reliabilityStatus = text("", 12f)
+        page.addView(reliabilityStatus)
+        exactAlarmButton = button("Allow exact alarms (on-time sends)") {
+            openSettings(Reliability.exactAlarmSettings(this), "exact alarm")
+        }
+        page.addView(exactAlarmButton)
+        batteryButton = button("Set battery to unrestricted") {
+            openSettings(Reliability.batterySettings(this), "battery")
+        }
+        page.addView(batteryButton)
+        notificationButton = button("Open notification settings") {
+            openSettings(Reliability.notificationSettings(this), "notification")
+        }
+        page.addView(notificationButton)
+        refreshReliability()
+
+        addSendWindowSection(page)
 
         page.addView(text("Scheduled messages", 17f, true))
         page.addView(text(
@@ -308,6 +343,137 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun addSendWindowSection(page: LinearLayout) {
+        sendWindow = SendWindowStore.load(this)
+        page.addView(text("Safe sending times", 17f, true))
+        sendWindowSummary = text("", 12f)
+        page.addView(sendWindowSummary)
+
+        val enabledBox = CheckBox(this).apply {
+            text = "Only send automated messages during allowed times"
+            isChecked = sendWindow.enabled
+        }
+        enabledBox.setOnCheckedChangeListener { _, checked -> updateSendWindow { it.copy(enabled = checked) } }
+        page.addView(enabledBox)
+
+        sendWindowFrom = button("") {
+            pickMinutes(sendWindow.startMinute) { minutes ->
+                updateSendWindow { it.copy(startMinute = minutes) }
+                updateSendWindowButtons()
+            }
+        }
+        sendWindowUntil = button("") {
+            pickMinutes(sendWindow.endMinute) { minutes ->
+                updateSendWindow { it.copy(endMinute = minutes) }
+                updateSendWindowButtons()
+            }
+        }
+        page.addView(sendWindowFrom)
+        page.addView(sendWindowUntil)
+
+        page.addView(text("Allowed days", 13f, true))
+        val dayOrder = listOf(
+            Calendar.MONDAY to "Mon", Calendar.TUESDAY to "Tue", Calendar.WEDNESDAY to "Wed", Calendar.THURSDAY to "Thu",
+            Calendar.FRIDAY to "Fri", Calendar.SATURDAY to "Sat", Calendar.SUNDAY to "Sun"
+        )
+        for (rowDays in dayOrder.chunked(4)) {
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for ((day, label) in rowDays) {
+                val box = CheckBox(this).apply {
+                    text = label
+                    isChecked = day in sendWindow.days
+                }
+                box.setOnCheckedChangeListener { _, checked ->
+                    updateSendWindow { it.copy(days = if (checked) it.days + day else it.days - day) }
+                }
+                row.addView(box, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            }
+            page.addView(row)
+        }
+
+        page.addView(text("If a send comes due outside allowed times", 13f, true))
+        val behaviourSpinner = Spinner(this)
+        behaviourSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, BlockedBehaviour.entries.map { it.label })
+        behaviourSpinner.setSelection(sendWindow.behaviour.ordinal)
+        behaviourSpinner.setOnItemSelectedListener(object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val chosen = BlockedBehaviour.entries[position]
+                if (chosen != sendWindow.behaviour) updateSendWindow { it.copy(behaviour = chosen) }
+            }
+        })
+        page.addView(behaviourSpinner)
+        page.addView(text(
+            "Times use this phone's time zone. These rules apply to automated sends. The manual test buttons and Send now ignore them.",
+            12f
+        ))
+        updateSendWindowButtons()
+        refreshSendWindowSummary()
+    }
+
+    private fun updateSendWindow(change: (SendWindowSettings) -> SendWindowSettings) {
+        sendWindow = change(sendWindow)
+        SendWindowStore.save(this, sendWindow)
+        refreshSendWindowSummary()
+    }
+
+    private fun clock(minutes: Int): String = "%02d:%02d".format(minutes / 60, minutes % 60)
+
+    private fun updateSendWindowButtons() {
+        sendWindowFrom.text = "Allowed from: ${clock(sendWindow.startMinute)} (tap to change)"
+        sendWindowUntil.text = "Allowed until: ${clock(sendWindow.endMinute)} (tap to change)"
+    }
+
+    private fun pickMinutes(current: Int, onPicked: (Int) -> Unit) {
+        TimePickerDialog(this, { _, hour, minute -> onPicked(hour * 60 + minute) }, current / 60, current % 60, true).show()
+    }
+
+    private fun refreshSendWindowSummary() {
+        val s = sendWindow
+        val dayNames = listOf(
+            Calendar.MONDAY to "Mon", Calendar.TUESDAY to "Tue", Calendar.WEDNESDAY to "Wed", Calendar.THURSDAY to "Thu",
+            Calendar.FRIDAY to "Fri", Calendar.SATURDAY to "Sat", Calendar.SUNDAY to "Sun"
+        )
+        sendWindowSummary.text = when {
+            !s.enabled -> "Safe sending times are OFF. Automated messages can be sent at any time."
+            s.days.isEmpty() -> "No days are allowed, so automated messages will never be sent while this is on."
+            else -> {
+                val days = if (s.days.size == 7) "every day" else dayNames.filter { it.first in s.days }.joinToString(", ") { it.second }
+                val hours = if (s.startMinute == s.endMinute) "at any hour" else "between ${clock(s.startMinute)} and ${clock(s.endMinute)}"
+                "Automated messages are only sent on $days $hours (${TimeZone.getDefault().id}). Outside that: ${s.behaviour.label.lowercase(Locale.getDefault())}."
+            }
+        }
+    }
+
+    private fun refreshReliability() {
+        val exact = Reliability.exactAlarmsAllowed(this)
+        val battery = Reliability.batteryUnrestricted(this)
+        val notifications = Reliability.notificationsEnabled(this)
+        exactAlarmButton.visibility = if (exact) View.GONE else View.VISIBLE
+        batteryButton.visibility = if (battery) View.GONE else View.VISIBLE
+        notificationButton.visibility = if (notifications) View.GONE else View.VISIBLE
+        fun mark(ok: Boolean) = if (ok) "OK" else "NOT SET"
+        reliabilityStatus.text = "Exact alarms: ${mark(exact)}\nBattery unrestricted: ${mark(battery)}\nNotifications: ${mark(notifications)}\n" +
+            if (exact && battery) {
+                "Scheduled sends should fire on time. Samsung phones also have a separate list: Settings > Battery > Background usage limits. Make sure this app is not under Sleeping apps or Deep sleeping apps."
+            } else {
+                "Without exact alarms and unrestricted battery, Android can delay scheduled sends by hours, especially overnight. The log shows how late each send fired."
+            }
+    }
+
+    private fun openSettings(intent: Intent?, what: String) {
+        if (intent == null) {
+            toast("Not needed on this Android version")
+            return
+        }
+        try {
+            startActivity(intent)
+        } catch (e: ActivityNotFoundException) {
+            appendLog("Could not open $what settings: ${e.message}")
+            toast("Could not open that settings screen; set it manually in Android app settings")
+        }
+    }
+
     private fun defaultStart(): Calendar = Calendar.getInstance().apply {
         add(Calendar.MINUTE, 5)
         set(Calendar.SECOND, 0)
@@ -403,11 +569,14 @@ class MainActivity : Activity() {
             return
         }
         for (s in schedules) {
-            val state = when {
+            val base = when {
                 s.enabled -> "Next: ${formatTime(s.nextRun)}"
+                s.retryAt > 0L -> ""
                 s.frequency == Frequency.ONCE && s.lastRun > 0 -> "Finished"
                 else -> "Paused"
             }
+            val held = if (s.retryAt > 0L) "Held until ${formatTime(s.retryAt)} (outside allowed sending times)" else ""
+            val state = listOf(base, held).filter { it.isNotEmpty() }.joinToString("\n")
             val last = if (s.lastRun > 0) "\nLast: ${formatTime(s.lastRun)} · ${s.lastStatus}" else ""
             scheduleList.addView(text(
                 "${s.nickname.ifBlank { masked(s.number) }} (${masked(s.number)}) · ${s.frequency.label} · ${s.sim.label}\n\"${s.template}\"\n$state$last",
@@ -415,7 +584,7 @@ class MainActivity : Activity() {
             ))
             val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             val weight = { LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
-            row.addView(button(if (s.enabled) "Pause" else "Resume") { toggleSchedule(s.id) }, weight())
+            row.addView(button(if (s.enabled || s.retryAt > 0L) "Pause" else "Resume") { toggleSchedule(s.id) }, weight())
             row.addView(button("Send now") {
                 Scheduler.run(this, s.id, manual = true)
                 refreshLogs()
@@ -434,8 +603,9 @@ class MainActivity : Activity() {
     private fun toggleSchedule(id: String) {
         val current = ScheduleStore.get(this, id) ?: return
         val now = System.currentTimeMillis()
-        val updated = if (current.enabled) {
-            current.copy(enabled = false)
+        val updated = if (current.enabled || current.retryAt > 0L) {
+            // Pausing also drops a send that was being held for retry.
+            current.copy(enabled = false, retryAt = 0L)
         } else {
             val next = if (current.nextRun > now) current.nextRun else current.frequency.nextAfter(current.nextRun, now)
             if (next == null) {
