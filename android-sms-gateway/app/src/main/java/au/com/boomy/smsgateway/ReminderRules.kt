@@ -95,7 +95,7 @@ object ReminderRules {
             "type" to a.type,
             "provider" to a.provider
         )
-        return Regex("\\{(\\w+)}").replace(template) { m ->
+        return Regex("\\{(\\w+)\\}").replace(template) { m ->
             values[m.groupValues[1].lowercase()] ?: m.value
         }
     }
