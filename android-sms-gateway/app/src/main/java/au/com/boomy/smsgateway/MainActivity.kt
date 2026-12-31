@@ -2,6 +2,7 @@ package au.com.boomy.smsgateway
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
 import android.content.ActivityNotFoundException
@@ -60,6 +61,17 @@ class MainActivity : Activity() {
     private lateinit var sendWindowFrom: Button
     private lateinit var sendWindowUntil: Button
     private var sendWindow = SendWindowSettings()
+    private lateinit var keyView: TextView
+    private lateinit var reminderUrl: EditText
+    private lateinit var reminderPilot: EditText
+    private lateinit var reminderTemplate: EditText
+    private lateinit var reminderSim: Spinner
+    private lateinit var reminderDay: Spinner
+    private lateinit var reminderTimeButton: Button
+    private lateinit var reminderEnabled: CheckBox
+    private lateinit var reminderDry: CheckBox
+    private lateinit var reminderSummary: TextView
+    private var reminderMinute = ReminderSettings().minuteOfDay
     private var scheduleStart: Calendar = defaultStart()
 
     private val templates = listOf(
@@ -86,7 +98,9 @@ class MainActivity : Activity() {
             // The user may just have returned from a system settings screen.
             refreshReliability()
             Scheduler.rearmUpcoming(this)
+            ReminderScheduler.arm(this) // exact alarms may just have been allowed
         }
+        if (::reminderSummary.isInitialized) refreshReminderSummary()
     }
 
     private fun buildScreen() {
@@ -99,7 +113,7 @@ class MainActivity : Activity() {
         setContentView(scroll)
 
         page.addView(text("Boomy SMS Gateway", 24f, true))
-        page.addView(text("Diagnostic build 0.3.0 · Manual testing and scheduled messages", 13f))
+        page.addView(text("Diagnostic build 0.4.0 · Manual testing, scheduled messages and appointment reminders", 13f))
         page.addView(text("Recipient", 17f, true))
         numberInput = edit("Mobile number, e.g. +61412345678")
         page.addView(numberInput)
@@ -167,6 +181,7 @@ class MainActivity : Activity() {
         refreshReliability()
 
         addSendWindowSection(page)
+        addReminderSection(page)
 
         page.addView(text("Scheduled messages", 17f, true))
         page.addView(text(
@@ -208,6 +223,212 @@ class MainActivity : Activity() {
             "Direct SMS requires Android's SEND_SMS permission and a working SIM. A successful submission callback is not proof of delivery. The Open SMS app option is the manual fallback.",
             12f
         ))
+    }
+
+    // ── Appointment reminders (reads the website's API) ──
+
+    private fun addReminderSection(page: LinearLayout) {
+        val settings = ReminderStore.load(this)
+        reminderMinute = settings.minuteOfDay
+
+        page.addView(text("Appointment reminders (website)", 17f, true))
+        page.addView(text(
+            "This phone has its own key, created inside Android's secure Keystore. The private key cannot leave the phone, so there is nothing to copy or store. " +
+                "Copy the public key below into the website under Settings > SMS gateway (add device).",
+            12f
+        ))
+        keyView = TextView(this).apply {
+            textSize = 11f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setBackgroundColor(0xFFEFEFEF.toInt())
+            text = "Preparing key…"
+        }
+        page.addView(keyView)
+        page.addView(button("Copy public key") {
+            executor.execute {
+                val pem = try { GatewayKeys.publicKeyPem() } catch (e: Exception) { null }
+                runOnUiThread { if (pem != null) { copyText(pem); toast("Public key copied") } else toast("Could not read the key") }
+            }
+        })
+        page.addView(button("Make a new key…") {
+            AlertDialog.Builder(this)
+                .setTitle("Make a new key?")
+                .setMessage("The old key stops working immediately. You must register the new public key on the website before reminders work again.")
+                .setPositiveButton("Make new key") { _, _ ->
+                    executor.execute {
+                        try {
+                            GatewayKeys.regenerate()
+                            GatewayLog.append(applicationContext, "Gateway key regenerated; register the new public key on the website")
+                        } catch (e: Exception) {
+                            GatewayLog.append(applicationContext, "Could not regenerate key: ${e.message}")
+                        }
+                        runOnUiThread { refreshKeyView(); refreshLogs() }
+                    }
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        })
+        refreshKeyView()
+
+        page.addView(text("Website address", 13f, true))
+        reminderUrl = edit("https://your-site.example.com").apply { setText(settings.serverUrl); setSingleLine(true) }
+        page.addView(reminderUrl)
+
+        page.addView(text("Which appointments", 13f, true))
+        reminderDay = Spinner(this)
+        reminderDay.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Today's appointments", "Tomorrow's appointments"))
+        reminderDay.setSelection(settings.dayOffset)
+        page.addView(reminderDay)
+        reminderTimeButton = button("") {
+            pickMinutes(reminderMinute) { minutes ->
+                reminderMinute = minutes
+                saveReminderSettings()
+            }
+        }
+        page.addView(reminderTimeButton)
+
+        page.addView(text("Message (tokens: {name} {fullname} {date} {time} {type} {provider})", 13f, true))
+        reminderTemplate = edit("Reminder text").apply {
+            setText(settings.template)
+            minLines = 3
+            gravity = android.view.Gravity.TOP
+        }
+        page.addView(reminderTemplate)
+        page.addView(button("Reset message to default") { reminderTemplate.setText(ReminderRules.DEFAULT_TEMPLATE); saveReminderSettings() })
+
+        page.addView(text("Send on", 13f, true))
+        reminderSim = Spinner(this)
+        reminderSim.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, SimChoice.entries.map { it.label })
+        reminderSim.setSelection(settings.sim.ordinal)
+        page.addView(reminderSim)
+
+        page.addView(text("Testing with one customer", 13f, true))
+        reminderPilot = edit("Pilot mobile (leave empty for everyone)").apply {
+            setText(settings.pilotMobile)
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+        }
+        page.addView(reminderPilot)
+        page.addView(text(
+            "When filled in, only appointments for this mobile are requested from the website, and the phone checks the number again so nobody else can be texted even if the website ignores the filter.",
+            12f
+        ))
+        reminderDry = CheckBox(this).apply {
+            text = "Dry run: write to the log what would be sent, but do not send"
+            isChecked = settings.dryRun
+        }
+        page.addView(reminderDry)
+        reminderEnabled = CheckBox(this).apply {
+            text = "Send reminders automatically every day"
+            isChecked = settings.enabled
+        }
+        page.addView(reminderEnabled)
+
+        reminderSummary = text("", 12f)
+        page.addView(reminderSummary)
+
+        page.addView(button("Save reminder settings") { saveReminderSettings(); toast("Saved") })
+        page.addView(button("Check appointments now (dry run)") {
+            saveReminderSettings()
+            ReminderRunner.runAsync(this, ReminderTrigger.MANUAL_DRY_RUN) { runOnUiThread { refreshLogs(); refreshReminderSummary() } }
+            toast("Checking…")
+        })
+        page.addView(button("Send reminders now") { confirmSendRemindersNow() })
+        page.addView(button("Forget which appointments were already reminded") {
+            ReminderStore.clearLedger(this)
+            appendLog("Cleared the list of appointments already reminded")
+            toast("Cleared")
+        })
+
+        // Listeners go on after the initial values are in, so setting them does not trigger saves.
+        reminderEnabled.setOnCheckedChangeListener { _, _ -> saveReminderSettings() }
+        reminderDry.setOnCheckedChangeListener { _, _ -> saveReminderSettings() }
+        val onPick = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                saveReminderSettings()
+            }
+        }
+        reminderDay.onItemSelectedListener = onPick
+        reminderSim.onItemSelectedListener = onPick
+        for (field in listOf(reminderUrl, reminderPilot, reminderTemplate)) {
+            field.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) saveReminderSettings() }
+        }
+        updateReminderTimeButton()
+        refreshReminderSummary()
+    }
+
+    private fun refreshKeyView() {
+        executor.execute {
+            val shown = try {
+                "Key id: ${GatewayKeys.keyId()}\n\n${GatewayKeys.publicKeyPem().trim()}"
+            } catch (e: Exception) {
+                "Could not create the key: ${e.javaClass.simpleName}: ${e.message}"
+            }
+            runOnUiThread { keyView.text = shown }
+        }
+    }
+
+    private fun readReminderSettings() = ReminderSettings(
+        serverUrl = reminderUrl.text.toString().trim(),
+        enabled = reminderEnabled.isChecked,
+        minuteOfDay = reminderMinute,
+        dayOffset = reminderDay.selectedItemPosition.coerceIn(0, 1),
+        template = reminderTemplate.text.toString().trim().ifBlank { ReminderRules.DEFAULT_TEMPLATE },
+        sim = SimChoice.entries.getOrElse(reminderSim.selectedItemPosition) { SimChoice.DEFAULT },
+        pilotMobile = reminderPilot.text.toString().trim(),
+        dryRun = reminderDry.isChecked
+    )
+
+    private fun saveReminderSettings() {
+        ReminderStore.save(this, readReminderSettings())
+        ReminderScheduler.arm(this)
+        updateReminderTimeButton()
+        refreshReminderSummary()
+    }
+
+    private fun updateReminderTimeButton() {
+        reminderTimeButton.text = "Reminder time: ${clock(reminderMinute)} (tap to change)"
+    }
+
+    private fun refreshReminderSummary() {
+        val s = ReminderStore.load(this)
+        val lines = ArrayList<String>()
+        val day = if (s.dayOffset == 0) "today's" else "tomorrow's"
+        lines.add(
+            if (s.enabled) "Automatic reminders are ON: every day at ${clock(s.minuteOfDay)} for $day appointments."
+            else "Automatic reminders are OFF."
+        )
+        if (GatewayClient.endpointFor(s.serverUrl) == null) lines.add("Enter your website's https:// address above.")
+        if (s.dryRun) lines.add("Dry run is ON: nothing is actually texted.")
+        if (s.pilotMobile.isNotBlank()) lines.add("Pilot mode: only ${ContactBook.masked(s.pilotMobile)} is fetched or texted.")
+        else lines.add("No pilot number set: reminders go to every customer with an appointment.")
+        val window = SendWindowStore.load(this)
+        if (s.enabled && !SendWindow.isAllowed(window, ReminderScheduler.nextOccurrence(s.minuteOfDay, System.currentTimeMillis()))) {
+            lines.add("Warning: ${clock(s.minuteOfDay)} is outside your safe sending times, so the automatic run will be ${window.behaviour.label.lowercase(Locale.getDefault())}.")
+        }
+        val last = ReminderStore.lastRun(this)
+        if (last.isNotBlank()) lines.add("Last run: $last")
+        reminderSummary.text = lines.joinToString("\n")
+    }
+
+    private fun confirmSendRemindersNow() {
+        saveReminderSettings()
+        val s = ReminderStore.load(this)
+        val day = if (s.dayOffset == 0) "today" else "tomorrow"
+        val who = if (s.pilotMobile.isBlank()) "EVERY customer with an appointment $day" else "the pilot mobile ${ContactBook.masked(s.pilotMobile)} only"
+        val what = if (s.dryRun) "Dry run is on, so this only writes to the log." else "This sends real SMS messages to $who."
+        AlertDialog.Builder(this)
+            .setTitle("Send reminders now?")
+            .setMessage("$what\nSafe sending times are ignored for this button. Anyone already reminded is skipped.")
+            .setPositiveButton(if (s.dryRun) "Run" else "Send") { _, _ ->
+                ReminderRunner.runAsync(this, ReminderTrigger.MANUAL_SEND) { runOnUiThread { refreshLogs(); refreshReminderSummary() } }
+                toast("Working…")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     private fun text(value: String, size: Float, bold: Boolean = false) = TextView(this).apply {

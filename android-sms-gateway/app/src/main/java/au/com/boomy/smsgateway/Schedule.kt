@@ -215,7 +215,7 @@ object Scheduler {
         alarms.cancel(pendingIntent(context, id, retry = true))
     }
 
-    private fun setAlarm(context: Context, triggerAt: Long, pi: PendingIntent) {
+    internal fun setAlarm(context: Context, triggerAt: Long, pi: PendingIntent) {
         val alarms = context.getSystemService(AlarmManager::class.java) ?: return
         try {
             if (canScheduleExact(context)) {
@@ -423,7 +423,10 @@ class ScheduleAlarmReceiver : BroadcastReceiver() {
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> Scheduler.rearmAll(context)
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                Scheduler.rearmAll(context)
+                ReminderScheduler.rearm(context)
+            }
         }
     }
 }
