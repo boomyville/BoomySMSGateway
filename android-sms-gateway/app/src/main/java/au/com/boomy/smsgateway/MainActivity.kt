@@ -62,16 +62,7 @@ class MainActivity : Activity() {
     private lateinit var sendWindowUntil: Button
     private var sendWindow = SendWindowSettings()
     private lateinit var keyView: TextView
-    private lateinit var reminderUrl: EditText
-    private lateinit var reminderPilot: EditText
-    private lateinit var reminderTemplate: EditText
-    private lateinit var reminderSim: Spinner
-    private lateinit var reminderDay: Spinner
-    private lateinit var reminderTimeButton: Button
-    private lateinit var reminderEnabled: CheckBox
-    private lateinit var reminderDry: CheckBox
     private lateinit var reminderSummary: TextView
-    private var reminderMinute = ReminderSettings().minuteOfDay
     private var scheduleStart: Calendar = defaultStart()
 
     private val templates = listOf(
@@ -82,28 +73,73 @@ class MainActivity : Activity() {
         "Custom message"
     )
 
+    // ── Screens: Home, Live, Test, Dev ──
+
+    private enum class Screen { HOME, LIVE, TEST, DEV }
+
+    private var screen = Screen.HOME
+    /** Saves any text boxes on the current screen; called before leaving it or when the app is paused. */
+    private var flushEdits: (() -> Unit)? = null
+    private var banner: TextView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        buildScreen()
-        refreshContacts()
+        // Rotating the phone recreates the activity; stay on the same screen.
+        val saved = savedInstanceState?.getString("screen")
+        show(Screen.entries.firstOrNull { it.name == saved } ?: Screen.HOME)
         appendLog("App started; Android ${android.os.Build.VERSION.RELEASE}; device ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+    }
+
+    override fun onPause() {
+        flushEdits?.invoke()
+        super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        flushEdits?.invoke()
+        super.onSaveInstanceState(outState)
+        outState.putString("screen", screen.name)
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onBackPressed() {
+        if (screen != Screen.HOME) show(Screen.HOME) else super.onBackPressed()
     }
 
     override fun onResume() {
         super.onResume()
-        if (::logView.isInitialized) refreshLogs()
-        if (::simStatus.isInitialized) refreshSimSection()
-        if (::scheduleList.isInitialized) refreshSchedules()
-        if (::reliabilityStatus.isInitialized) {
-            // The user may just have returned from a system settings screen.
-            refreshReliability()
-            Scheduler.rearmUpcoming(this)
-            ReminderScheduler.arm(this) // exact alarms may just have been allowed
+        when (screen) {
+            Screen.HOME -> show(Screen.HOME)
+            Screen.LIVE -> {
+                // The user may just have returned from a system settings screen.
+                refreshReliability()
+                Scheduler.rearmUpcoming(this)
+                ReminderScheduler.arm(this) // exact alarms may just have been allowed
+                refreshReminderSummary()
+                refreshPermissionRow()
+                refreshLogs()
+            }
+            Screen.TEST -> {
+                refreshReminderSummary()
+                refreshPermissionRow()
+                refreshLogs()
+            }
+            Screen.DEV -> {
+                refreshLogs()
+                refreshSimSection()
+                refreshSchedules()
+                refreshReliability()
+                Scheduler.rearmUpcoming(this)
+                ReminderScheduler.arm(this)
+            }
         }
-        if (::reminderSummary.isInitialized) refreshReminderSummary()
     }
 
-    private fun buildScreen() {
+    private fun show(target: Screen) {
+        flushEdits?.invoke()
+        flushEdits = null
+        banner = null
+        screen = target
         val scroll = ScrollView(this)
         val page = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -111,21 +147,226 @@ class MainActivity : Activity() {
         }
         scroll.addView(page)
         setContentView(scroll)
+        when (target) {
+            Screen.HOME -> buildHome(page)
+            Screen.LIVE -> buildLive(page)
+            Screen.TEST -> buildTest(page)
+            Screen.DEV -> buildDev(page)
+        }
+    }
 
-        page.addView(text("Boomy SMS Gateway", 24f, true))
-        page.addView(text("Diagnostic build 0.4.0 · Manual testing, scheduled messages and appointment reminders", 13f))
-        page.addView(text("Recipient", 17f, true))
+    private fun subHeader(page: LinearLayout, title: String, subtitle: String) {
+        page.addView(button("\u2039  Back to home") { show(Screen.HOME) })
+        page.addView(text(title, 24f, true))
+        page.addView(text(subtitle, 13f))
+    }
+
+    // ── Home ──
+
+    private fun buildHome(page: LinearLayout) {
+        page.addView(text("Boomy SMS Gateway", 26f, true))
+        page.addView(text("Version ${appVersion()}", 12f))
+        page.addSpaced(newBanner(), 6)
+        page.addSpaced(bigButton("Live", "Real reminders to customers: schedule, message, connection", COLOR_LIVE) { show(Screen.LIVE) }, 16)
+        page.addSpaced(bigButton("Test", "Try it on one pilot customer, or do a dry run", COLOR_TEST) { show(Screen.TEST) }, 12)
+        page.addSpaced(bigButton("Dev", "Diagnostics: manual SMS, schedules, internet test, logs", COLOR_DEV) { show(Screen.DEV) }, 12)
+        val last = ReminderStore.lastRun(this)
+        if (last.isNotBlank()) page.addSpaced(text("Last reminder run: $last", 12f), 12)
+    }
+
+    private fun appVersion(): String = try {
+        @Suppress("DEPRECATION")
+        packageManager.getPackageInfo(packageName, 0).versionName ?: "?"
+    } catch (_: Exception) {
+        "?"
+    }
+
+    // ── Live ──
+
+    private fun buildLive(page: LinearLayout) {
+        subHeader(page, "Live reminders", "The real thing: texts customers about their appointments.")
+        page.addSpaced(newBanner(), 6)
+        val settings = ReminderStore.load(this)
+
+        if (isTestMode(settings)) {
+            page.addView(text(
+                "Reminders are still in test mode (dry run and/or a pilot mobile, set on the Test screen). Going live sends to every customer.",
+                12f
+            ))
+            page.addView(button("Go live: turn off dry run and pilot\u2026") { confirmGoLive() })
+        }
+
+        addPermissionRow(page)
+
+        page.addView(section("Schedule"))
+        val enabledBox = CheckBox(this).apply {
+            text = "Send reminders automatically every day"
+            isChecked = settings.enabled
+        }
+        enabledBox.setOnCheckedChangeListener { box, checked ->
+            val now = ReminderStore.load(this)
+            if (checked && !isTestMode(now)) {
+                // Going from off to really texting everyone deserves a second look.
+                box.setOnCheckedChangeListener(null)
+                box.isChecked = false
+                AlertDialog.Builder(this)
+                    .setTitle("Turn on live reminders?")
+                    .setMessage("Every day at ${clock(now.minuteOfDay)} this phone will text EVERY customer with ${if (now.dayOffset == 0) "an appointment today" else "an appointment tomorrow"}.")
+                    .setPositiveButton("Turn on") { _, _ -> updateReminder { it.copy(enabled = true) }; show(Screen.LIVE) }
+                    .setNegativeButton("Cancel") { _, _ -> show(Screen.LIVE) }
+                    .show()
+            } else {
+                updateReminder { it.copy(enabled = checked) }
+            }
+        }
+        page.addView(enabledBox)
+        page.addView(daySpinner(settings))
+        page.addView(reminderTimeButton(settings))
+        page.addView(text("Send on", 13f, true))
+        page.addView(reminderSimSpinner(settings))
+
+        page.addView(section("Message"))
+        page.addView(text("Tokens: {name} {fullname} {date} {time} {type} {provider}", 12f))
+        val template = edit("Reminder text").apply {
+            setText(settings.template)
+            minLines = 3
+            gravity = android.view.Gravity.TOP
+        }
+        page.addView(template)
+        val preview = text("", 12f)
+        fun refreshPreview() { preview.text = "Preview (sample customer): " + previewOf(template.text.toString()) }
+        refreshPreview()
+        template.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { refreshPreview() }
+        })
+        page.addView(preview)
+        page.addView(button("Reset message to default") { template.setText(ReminderRules.DEFAULT_TEMPLATE) })
+
+        addSendWindowSection(page)
+
+        page.addView(section("Connection to the website"))
+        page.addView(text(
+            "This phone has its own key, created inside Android's secure Keystore. The private key cannot leave the phone, so there is nothing to copy or store. " +
+                "Copy the public key below into the website under Settings > SMS gateway (add device).",
+            12f
+        ))
+        val url = edit("https://your-site.example.com").apply { setText(settings.serverUrl); setSingleLine(true) }
+        page.addView(text("Website address", 13f, true))
+        page.addView(url)
+        addKeyControls(page)
+
+        addReliabilitySection(page)
+
+        page.addView(section("Run now"))
+        reminderSummary = text("", 12f)
+        page.addView(reminderSummary)
+        page.addView(button("Send reminders now") { confirmSendRemindersNow(fromTest = false) })
+
+        addLogSection(page)
+
+        flushEdits = {
+            updateReminder {
+                it.copy(
+                    serverUrl = url.text.toString().trim(),
+                    template = template.text.toString().trim().ifBlank { ReminderRules.DEFAULT_TEMPLATE }
+                )
+            }
+        }
+        for (field in listOf(url, template)) {
+            field.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) flushEdits?.invoke() }
+        }
+        refreshReminderSummary()
+    }
+
+    private fun confirmGoLive() {
+        val s = ReminderStore.load(this)
+        val day = if (s.dayOffset == 0) "today" else "tomorrow"
+        AlertDialog.Builder(this)
+            .setTitle("Go live?")
+            .setMessage("This turns off dry run and clears the pilot mobile. From then on, reminders go to EVERY customer with an appointment $day. Nothing is sent until you turn on automatic sending or press Send reminders now.")
+            .setPositiveButton("Go live") { _, _ ->
+                updateReminder { it.copy(dryRun = false, pilotMobile = "") }
+                appendLog("Reminders switched from test mode to live (dry run off, pilot cleared)")
+                show(Screen.LIVE)
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // ── Test ──
+
+    private fun buildTest(page: LinearLayout) {
+        subHeader(page, "Test reminders", "Safe checks before going live. Nothing here can reach other customers.")
+        page.addSpaced(newBanner(), 6)
+        val settings = ReminderStore.load(this)
+
+        addPermissionRow(page)
+
+        page.addView(section("Who and what"))
+        page.addView(text(
+            "With a pilot mobile set, only that customer's appointments are requested from the website, and the phone checks the number again so nobody else can be texted even if the website ignores the filter.",
+            12f
+        ))
+        val pilot = edit("Pilot mobile (leave empty for everyone)").apply {
+            setText(settings.pilotMobile)
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+        }
+        page.addView(pilot)
+        page.addView(daySpinner(settings))
+        val dry = CheckBox(this).apply {
+            text = "Dry run: write to the log what would be sent, but do not send"
+            isChecked = settings.dryRun
+        }
+        dry.setOnCheckedChangeListener { _, checked -> updateReminder { it.copy(dryRun = checked) } }
+        page.addView(dry)
+        page.addView(text("Message (edit it on the Live screen): " + previewOf(settings.template), 12f))
+
+        page.addView(section("Try it"))
+        reminderSummary = text("", 12f)
+        page.addView(reminderSummary)
+        page.addView(button("1. Check appointments now (dry run)") {
+            flushEdits?.invoke()
+            ReminderRunner.runAsync(this, ReminderTrigger.MANUAL_DRY_RUN) { runOnUiThread { refreshLogs(); refreshReminderSummary() } }
+            toast("Checking\u2026")
+        })
+        page.addView(button("2. Send to the pilot mobile now") { confirmSendRemindersNow(fromTest = true) })
+        page.addView(button("Forget which appointments were already reminded") {
+            ReminderStore.clearLedger(this)
+            appendLog("Cleared the list of appointments already reminded")
+            toast("Cleared")
+        })
+        page.addView(text(
+            "Each appointment is only reminded once. If you want to test the same appointment again, forget the list first.",
+            12f
+        ))
+
+        addLogSection(page)
+
+        flushEdits = { updateReminder { it.copy(pilotMobile = pilot.text.toString().trim()) } }
+        pilot.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) flushEdits?.invoke() }
+        refreshReminderSummary()
+    }
+
+    // ── Dev ──
+
+    private fun buildDev(page: LinearLayout) {
+        subHeader(page, "Dev tools", "Manual sending, schedules, diagnostics and the log.")
+
+        page.addView(section("Recipient"))
         numberInput = edit("Mobile number, e.g. +61412345678")
         page.addView(numberInput)
         nicknameInput = edit("Nickname (optional)")
         page.addView(nicknameInput)
         page.addView(button("Save number to address book") { saveContact() })
-        page.addView(text("Saved contacts", 17f, true))
+        page.addView(section("Saved contacts"))
         contactSpinner = Spinner(this)
         page.addView(contactSpinner)
         page.addView(button("Use selected contact") { useSelectedContact() })
 
-        page.addView(text("Message", 17f, true))
+        page.addView(section("Message"))
         templateSpinner = Spinner(this)
         templateSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, templates)
         page.addView(templateSpinner)
@@ -140,7 +381,7 @@ class MainActivity : Activity() {
             }
         })
 
-        page.addView(text("Send from SIM", 17f, true))
+        page.addView(section("Send from SIM"))
         simStatus = text("", 12f)
         page.addView(simStatus)
         simPermissionButton = button("Detect SIMs (allow Phone permission)") {
@@ -163,27 +404,9 @@ class MainActivity : Activity() {
         page.addView(button("Send multipart SMS (long message)") { sendDirect(multipart = true) })
         page.addView(button("Open SMS app (you press Send)") { openSmsApp() })
 
-        page.addView(text("Reliable scheduling", 17f, true))
-        reliabilityStatus = text("", 12f)
-        page.addView(reliabilityStatus)
-        exactAlarmButton = button("Allow exact alarms (on-time sends)") {
-            openSettings(Reliability.exactAlarmSettings(this), "exact alarm")
-        }
-        page.addView(exactAlarmButton)
-        batteryButton = button("Set battery to unrestricted") {
-            openSettings(Reliability.batterySettings(this), "battery")
-        }
-        page.addView(batteryButton)
-        notificationButton = button("Open notification settings") {
-            openSettings(Reliability.notificationSettings(this), "notification")
-        }
-        page.addView(notificationButton)
-        refreshReliability()
+        addReliabilitySection(page)
 
-        addSendWindowSection(page)
-        addReminderSection(page)
-
-        page.addView(text("Scheduled messages", 17f, true))
+        page.addView(section("Scheduled messages"))
         page.addView(text(
             "Uses the saved contact chosen above and the message box as the template. {name} is replaced with the contact's nickname. Each send creates a notification and a log entry.",
             12f
@@ -199,13 +422,41 @@ class MainActivity : Activity() {
         page.addView(scheduleList)
         refreshSchedules()
 
-        page.addView(text("Internet diagnostics", 17f, true))
+        page.addView(section("Internet diagnostics"))
         page.addView(button("Test HTTPS access to Google") { testInternet() })
         page.addView(button("Copy curl command") {
             copyText("curl -i --max-time 15 https://www.google.com/generate_204")
             appendLog("Copied curl equivalent for Google HTTPS connectivity test")
         })
-        page.addView(text("Diagnostics log", 17f, true))
+        page.addView(text(
+            "Direct SMS requires Android's SEND_SMS permission and a working SIM. A successful submission callback is not proof of delivery. The Open SMS app option is the manual fallback.",
+            12f
+        ))
+        addLogSection(page)
+        refreshContacts()
+    }
+
+    private fun addReliabilitySection(page: LinearLayout) {
+        page.addView(section("Reliable scheduling"))
+        reliabilityStatus = text("", 12f)
+        page.addView(reliabilityStatus)
+        exactAlarmButton = button("Allow exact alarms (on-time sends)") {
+            openSettings(Reliability.exactAlarmSettings(this), "exact alarm")
+        }
+        page.addView(exactAlarmButton)
+        batteryButton = button("Set battery to unrestricted") {
+            openSettings(Reliability.batterySettings(this), "battery")
+        }
+        page.addView(batteryButton)
+        notificationButton = button("Open notification settings") {
+            openSettings(Reliability.notificationSettings(this), "notification")
+        }
+        page.addView(notificationButton)
+        refreshReliability()
+    }
+
+    private fun addLogSection(page: LinearLayout) {
+        page.addView(section("Diagnostics log"))
         logView = TextView(this).apply {
             textSize = 12f
             setTextIsSelectable(true)
@@ -219,31 +470,144 @@ class MainActivity : Activity() {
             refreshLogs()
             appendLog("Log cleared")
         })
-        page.addView(text(
-            "Direct SMS requires Android's SEND_SMS permission and a working SIM. A successful submission callback is not proof of delivery. The Open SMS app option is the manual fallback.",
-            12f
-        ))
+        refreshLogs()
     }
 
-    // ── Appointment reminders (reads the website's API) ──
+    // ── Appointment reminders: shared pieces ──
 
-    private fun addReminderSection(page: LinearLayout) {
-        val settings = ReminderStore.load(this)
-        reminderMinute = settings.minuteOfDay
+    private fun isTestMode(s: ReminderSettings) = s.dryRun || s.pilotMobile.isNotBlank()
 
-        page.addView(text("Appointment reminders (website)", 17f, true))
-        page.addView(text(
-            "This phone has its own key, created inside Android's secure Keystore. The private key cannot leave the phone, so there is nothing to copy or store. " +
-                "Copy the public key below into the website under Settings > SMS gateway (add device).",
-            12f
-        ))
+    /** Colour and text describing what the reminders will do right now. */
+    private fun modeSummary(s: ReminderSettings): Pair<Int, String> {
+        val day = if (s.dayOffset == 0) "today's" else "tomorrow's"
+        val parts = ArrayList<String>()
+        if (s.dryRun) parts.add("dry run, nothing is sent")
+        if (s.pilotMobile.isNotBlank()) parts.add("only ${ContactBook.masked(s.pilotMobile)} is texted")
+        val testParts = parts.joinToString("; ")
+        return when {
+            s.enabled && !isTestMode(s) ->
+                COLOR_LIVE to "LIVE\nTexting every customer with $day appointments daily at ${clock(s.minuteOfDay)}."
+            s.enabled ->
+                COLOR_TEST to "TEST MODE\nThe daily run at ${clock(s.minuteOfDay)} is on, but $testParts."
+            isTestMode(s) ->
+                COLOR_TEST to "TEST MODE (automatic sending is off)\n${testParts.replaceFirstChar { it.uppercase() }}."
+            else ->
+                COLOR_DEV to "REMINDERS OFF\nNothing is sent automatically. Turn it on under Live."
+        }
+    }
+
+    private fun styleBanner(view: TextView) {
+        val (color, message) = modeSummary(ReminderStore.load(this))
+        view.text = message
+        view.background = rounded(color)
+    }
+
+    private fun newBanner(): TextView = TextView(this).apply {
+        textSize = 14f
+        setTextColor(0xFFFFFFFF.toInt())
+        setPadding(dp(14), dp(12), dp(14), dp(12))
+        styleBanner(this)
+        banner = this
+    }
+
+    /** Saves a change to the reminder settings and brings the alarm and the banner up to date. */
+    private fun updateReminder(change: (ReminderSettings) -> ReminderSettings) {
+        val old = ReminderStore.load(this)
+        val new = change(old)
+        if (new == old) return
+        ReminderStore.save(this, new)
+        ReminderScheduler.arm(this)
+        banner?.let { styleBanner(it) }
+        if (::reminderSummary.isInitialized) refreshReminderSummary()
+    }
+
+    private fun daySpinner(s: ReminderSettings): Spinner = Spinner(this).apply {
+        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Today's appointments", "Tomorrow's appointments"))
+        setSelection(s.dayOffset.coerceIn(0, 1))
+        onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                updateReminder { it.copy(dayOffset = position.coerceIn(0, 1)) }
+            }
+        }
+    }
+
+    private fun reminderSimSpinner(s: ReminderSettings): Spinner = Spinner(this).apply {
+        adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, SimChoice.entries.map { it.label })
+        setSelection(s.sim.ordinal)
+        onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                val chosen = SimChoice.entries.getOrElse(position) { SimChoice.DEFAULT }
+                updateReminder { it.copy(sim = chosen) }
+            }
+        }
+    }
+
+    private fun reminderTimeButton(s: ReminderSettings): Button {
+        val b = Button(this).apply { isAllCaps = false }
+        fun label(minutes: Int) = "Reminder time: ${clock(minutes)} (tap to change)"
+        b.text = label(s.minuteOfDay)
+        b.setOnClickListener {
+            pickMinutes(ReminderStore.load(this).minuteOfDay) { minutes ->
+                updateReminder { it.copy(minuteOfDay = minutes) }
+                b.text = label(minutes)
+            }
+        }
+        return b
+    }
+
+    /** What the message looks like for a made-up customer tomorrow at 9:30. */
+    private fun previewOf(template: String): String {
+        val start = java.time.OffsetDateTime.now().plusDays(1).withHour(9).withMinute(30).withSecond(0).withNano(0)
+        val sample = ApiAppointment(
+            0, start.format(java.time.format.DateTimeFormatter.ISO_OFFSET_DATE_TIME), "booked",
+            "Eye test", "Dr Optic", "Jane Citizen", "0412 345 678"
+        )
+        return ReminderRules.render(template.ifBlank { ReminderRules.DEFAULT_TEMPLATE }, sample)
+    }
+
+    // SMS / notification permission, needed by reminders as much as by the manual send buttons.
+
+    private lateinit var permStatus: TextView
+    private lateinit var permButton: Button
+
+    private fun missingPermissions(): List<String> {
+        val missing = ArrayList<String>()
+        if (checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) missing.add(Manifest.permission.SEND_SMS)
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            missing.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        return missing
+    }
+
+    private fun addPermissionRow(page: LinearLayout) {
+        permStatus = text("", 12f)
+        page.addView(permStatus)
+        permButton = button("Allow SMS sending and notifications") {
+            val missing = missingPermissions()
+            if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), REQUEST_SMS)
+        }
+        page.addView(permButton)
+        refreshPermissionRow()
+    }
+
+    private fun refreshPermissionRow() {
+        if (!::permStatus.isInitialized) return
+        val missing = missingPermissions()
+        permStatus.text = if (missing.isEmpty()) "SMS sending and notifications: allowed."
+        else "Not allowed yet: " + missing.joinToString { it.substringAfterLast('.') } + ". Reminders cannot be sent until SMS is allowed."
+        permButton.visibility = if (missing.isEmpty()) View.GONE else View.VISIBLE
+    }
+
+    private fun addKeyControls(page: LinearLayout) {
         keyView = TextView(this).apply {
             textSize = 11f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextIsSelectable(true)
             setPadding(dp(10), dp(10), dp(10), dp(10))
             setBackgroundColor(0xFFEFEFEF.toInt())
-            text = "Preparing key…"
+            text = "Preparing key\u2026"
         }
         page.addView(keyView)
         page.addView(button("Copy public key") {
@@ -252,7 +616,7 @@ class MainActivity : Activity() {
                 runOnUiThread { if (pem != null) { copyText(pem); toast("Public key copied") } else toast("Could not read the key") }
             }
         })
-        page.addView(button("Make a new key…") {
+        page.addView(button("Make a new key\u2026") {
             AlertDialog.Builder(this)
                 .setTitle("Make a new key?")
                 .setMessage("The old key stops working immediately. You must register the new public key on the website before reminders work again.")
@@ -271,93 +635,6 @@ class MainActivity : Activity() {
                 .show()
         })
         refreshKeyView()
-
-        page.addView(text("Website address", 13f, true))
-        reminderUrl = edit("https://your-site.example.com").apply { setText(settings.serverUrl); setSingleLine(true) }
-        page.addView(reminderUrl)
-
-        page.addView(text("Which appointments", 13f, true))
-        reminderDay = Spinner(this)
-        reminderDay.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Today's appointments", "Tomorrow's appointments"))
-        reminderDay.setSelection(settings.dayOffset)
-        page.addView(reminderDay)
-        reminderTimeButton = button("") {
-            pickMinutes(reminderMinute) { minutes ->
-                reminderMinute = minutes
-                saveReminderSettings()
-            }
-        }
-        page.addView(reminderTimeButton)
-
-        page.addView(text("Message (tokens: {name} {fullname} {date} {time} {type} {provider})", 13f, true))
-        reminderTemplate = edit("Reminder text").apply {
-            setText(settings.template)
-            minLines = 3
-            gravity = android.view.Gravity.TOP
-        }
-        page.addView(reminderTemplate)
-        page.addView(button("Reset message to default") { reminderTemplate.setText(ReminderRules.DEFAULT_TEMPLATE); saveReminderSettings() })
-
-        page.addView(text("Send on", 13f, true))
-        reminderSim = Spinner(this)
-        reminderSim.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, SimChoice.entries.map { it.label })
-        reminderSim.setSelection(settings.sim.ordinal)
-        page.addView(reminderSim)
-
-        page.addView(text("Testing with one customer", 13f, true))
-        reminderPilot = edit("Pilot mobile (leave empty for everyone)").apply {
-            setText(settings.pilotMobile)
-            setSingleLine(true)
-            inputType = android.text.InputType.TYPE_CLASS_PHONE
-        }
-        page.addView(reminderPilot)
-        page.addView(text(
-            "When filled in, only appointments for this mobile are requested from the website, and the phone checks the number again so nobody else can be texted even if the website ignores the filter.",
-            12f
-        ))
-        reminderDry = CheckBox(this).apply {
-            text = "Dry run: write to the log what would be sent, but do not send"
-            isChecked = settings.dryRun
-        }
-        page.addView(reminderDry)
-        reminderEnabled = CheckBox(this).apply {
-            text = "Send reminders automatically every day"
-            isChecked = settings.enabled
-        }
-        page.addView(reminderEnabled)
-
-        reminderSummary = text("", 12f)
-        page.addView(reminderSummary)
-
-        page.addView(button("Save reminder settings") { saveReminderSettings(); toast("Saved") })
-        page.addView(button("Check appointments now (dry run)") {
-            saveReminderSettings()
-            ReminderRunner.runAsync(this, ReminderTrigger.MANUAL_DRY_RUN) { runOnUiThread { refreshLogs(); refreshReminderSummary() } }
-            toast("Checking…")
-        })
-        page.addView(button("Send reminders now") { confirmSendRemindersNow() })
-        page.addView(button("Forget which appointments were already reminded") {
-            ReminderStore.clearLedger(this)
-            appendLog("Cleared the list of appointments already reminded")
-            toast("Cleared")
-        })
-
-        // Listeners go on after the initial values are in, so setting them does not trigger saves.
-        reminderEnabled.setOnCheckedChangeListener { _, _ -> saveReminderSettings() }
-        reminderDry.setOnCheckedChangeListener { _, _ -> saveReminderSettings() }
-        val onPick = object : android.widget.AdapterView.OnItemSelectedListener {
-            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
-            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                saveReminderSettings()
-            }
-        }
-        reminderDay.onItemSelectedListener = onPick
-        reminderSim.onItemSelectedListener = onPick
-        for (field in listOf(reminderUrl, reminderPilot, reminderTemplate)) {
-            field.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) saveReminderSettings() }
-        }
-        updateReminderTimeButton()
-        refreshReminderSummary()
     }
 
     private fun refreshKeyView() {
@@ -371,52 +648,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun readReminderSettings() = ReminderSettings(
-        serverUrl = reminderUrl.text.toString().trim(),
-        enabled = reminderEnabled.isChecked,
-        minuteOfDay = reminderMinute,
-        dayOffset = reminderDay.selectedItemPosition.coerceIn(0, 1),
-        template = reminderTemplate.text.toString().trim().ifBlank { ReminderRules.DEFAULT_TEMPLATE },
-        sim = SimChoice.entries.getOrElse(reminderSim.selectedItemPosition) { SimChoice.DEFAULT },
-        pilotMobile = reminderPilot.text.toString().trim(),
-        dryRun = reminderDry.isChecked
-    )
-
-    private fun saveReminderSettings() {
-        ReminderStore.save(this, readReminderSettings())
-        ReminderScheduler.arm(this)
-        updateReminderTimeButton()
-        refreshReminderSummary()
-    }
-
-    private fun updateReminderTimeButton() {
-        reminderTimeButton.text = "Reminder time: ${clock(reminderMinute)} (tap to change)"
-    }
-
     private fun refreshReminderSummary() {
+        if (!::reminderSummary.isInitialized) return
         val s = ReminderStore.load(this)
         val lines = ArrayList<String>()
-        val day = if (s.dayOffset == 0) "today's" else "tomorrow's"
-        lines.add(
-            if (s.enabled) "Automatic reminders are ON: every day at ${clock(s.minuteOfDay)} for $day appointments."
-            else "Automatic reminders are OFF."
-        )
-        if (GatewayClient.endpointFor(s.serverUrl) == null) lines.add("Enter your website's https:// address above.")
-        if (s.dryRun) lines.add("Dry run is ON: nothing is actually texted.")
-        if (s.pilotMobile.isNotBlank()) lines.add("Pilot mode: only ${ContactBook.masked(s.pilotMobile)} is fetched or texted.")
-        else lines.add("No pilot number set: reminders go to every customer with an appointment.")
+        if (GatewayClient.endpointFor(s.serverUrl) == null) lines.add("Enter your website's https:// address on the Live screen.")
         val window = SendWindowStore.load(this)
         if (s.enabled && !SendWindow.isAllowed(window, ReminderScheduler.nextOccurrence(s.minuteOfDay, System.currentTimeMillis()))) {
             lines.add("Warning: ${clock(s.minuteOfDay)} is outside your safe sending times, so the automatic run will be ${window.behaviour.label.lowercase(Locale.getDefault())}.")
         }
         val last = ReminderStore.lastRun(this)
-        if (last.isNotBlank()) lines.add("Last run: $last")
+        lines.add(if (last.isNotBlank()) "Last run: $last" else "No reminder run yet.")
         reminderSummary.text = lines.joinToString("\n")
     }
 
-    private fun confirmSendRemindersNow() {
-        saveReminderSettings()
+    private fun confirmSendRemindersNow(fromTest: Boolean) {
+        flushEdits?.invoke()
         val s = ReminderStore.load(this)
+        if (fromTest && s.pilotMobile.isBlank()) {
+            toast("Enter a pilot mobile first, so this cannot text everyone")
+            return
+        }
         val day = if (s.dayOffset == 0) "today" else "tomorrow"
         val who = if (s.pilotMobile.isBlank()) "EVERY customer with an appointment $day" else "the pilot mobile ${ContactBook.masked(s.pilotMobile)} only"
         val what = if (s.dryRun) "Dry run is on, so this only writes to the log." else "This sends real SMS messages to $who."
@@ -425,10 +677,47 @@ class MainActivity : Activity() {
             .setMessage("$what\nSafe sending times are ignored for this button. Anyone already reminded is skipped.")
             .setPositiveButton(if (s.dryRun) "Run" else "Send") { _, _ ->
                 ReminderRunner.runAsync(this, ReminderTrigger.MANUAL_SEND) { runOnUiThread { refreshLogs(); refreshReminderSummary() } }
-                toast("Working…")
+                toast("Working\u2026")
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    // ── Look and feel ──
+
+    private fun rounded(color: Int, radiusDp: Int = 12) = android.graphics.drawable.GradientDrawable().apply {
+        setColor(color)
+        cornerRadius = dp(radiusDp).toFloat()
+    }
+
+    private fun LinearLayout.addSpaced(view: View, topDp: Int = 10) {
+        addView(view, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(topDp)
+        })
+    }
+
+    /** A section heading with a thin line above it. */
+    private fun section(title: String): View = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(0, dp(14), 0, 0)
+        addView(View(this@MainActivity).apply { setBackgroundColor(0xFFDDDDDD.toInt()) }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
+        addView(text(title, 17f, true))
+    }
+
+    private fun bigButton(title: String, subtitle: String, color: Int, action: () -> Unit) = Button(this).apply {
+        val label = android.text.SpannableString("$title\n$subtitle").apply {
+            setSpan(android.text.style.RelativeSizeSpan(1.5f), 0, title.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), 0, title.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        text = label
+        isAllCaps = false
+        textSize = 13f
+        setTextColor(0xFFFFFFFF.toInt())
+        gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+        background = rounded(color)
+        minHeight = dp(96)
+        setPadding(dp(18), dp(14), dp(18), dp(14))
+        setOnClickListener { action() }
     }
 
     private fun text(value: String, size: Float, bold: Boolean = false) = TextView(this).apply {
@@ -566,7 +855,7 @@ class MainActivity : Activity() {
 
     private fun addSendWindowSection(page: LinearLayout) {
         sendWindow = SendWindowStore.load(this)
-        page.addView(text("Safe sending times", 17f, true))
+        page.addView(section("Safe sending times"))
         sendWindowSummary = text("", 12f)
         page.addView(sendWindowSummary)
 
@@ -919,11 +1208,12 @@ class MainActivity : Activity() {
             )
         }
         if (requestCode == REQUEST_SMS) {
+            refreshPermissionRow()
             if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-                appendLog("Android granted SEND_SMS permission. Tap the direct SMS button again to send.")
-                toast("SMS permission granted; tap Send again")
+                appendLog("Android granted SEND_SMS permission.")
+                toast("SMS permission granted")
             } else {
-                appendLog("Android denied SEND_SMS permission. Direct SMS is unavailable; try Open SMS app or inspect installation restrictions.")
+                appendLog("Android denied SEND_SMS permission. Sending is unavailable; on Dev you can try Open SMS app, or check installation restrictions.")
                 toast("SMS permission denied")
             }
         }
@@ -935,6 +1225,9 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        private const val COLOR_LIVE = 0xFF2E7D32.toInt()
+        private const val COLOR_TEST = 0xFFEF6C00.toInt()
+        private const val COLOR_DEV = 0xFF455A64.toInt()
         private const val REQUEST_SMS = 4102
         private const val REQUEST_PHONE = 4103
         private const val REQUEST_SCHEDULE = 4104

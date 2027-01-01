@@ -1,6 +1,16 @@
-# Boomy SMS Gateway — Android test app (v0.4)
+# Boomy SMS Gateway — Android test app (v0.5)
 
 This is the first, standalone Android diagnostic app for testing SMS sending from an Android phone. From v0.4 it can read appointments from the Boomy Appointments website and text reminders (see *Appointment reminders* below). It does not report results back to the website yet.
+
+## Screens
+
+The app opens on a home screen with a banner and three buttons. The banner is **green LIVE** when reminders really go to every customer, **orange TEST MODE** when a dry run or a pilot mobile is active, and **grey OFF** when automatic sending is off.
+
+- **Live**: the real thing. Turn on daily reminders (turning on live mode asks you to confirm), choose today's or tomorrow's appointments, the time, the SIM and the message (with a preview for a sample customer). Also safe sending times, the connection to the website (address and this phone's public key) and the reliability settings. If reminders are still in test mode there is a **Go live** button that turns off the dry run and clears the pilot mobile after a confirmation.
+- **Test**: pilot mobile, dry run switch, *Check appointments now (dry run)*, *Send to the pilot mobile now* (refuses to run without a pilot mobile, so it can never text everyone) and *Forget which appointments were already reminded*.
+- **Dev**: the original diagnostics: manual SMS (direct, multipart, open SMS app), saved contacts, SIM choice, scheduled messages, internet test and the log.
+
+The Live and Test screens both show an SMS-permission row if Android has not yet allowed SMS or notifications. The back button returns to the home screen, and rotating the phone keeps you on the same screen.
 
 ## What is included
 
@@ -78,7 +88,7 @@ android-sms-gateway/
   gradle.properties
   app/build.gradle.kts
   app/src/main/AndroidManifest.xml
-  app/src/main/java/au/com/boomy/smsgateway/MainActivity.kt
+  app/src/main/java/au/com/boomy/smsgateway/MainActivity.kt   (Home / Live / Test / Dev screens)
   app/src/main/java/au/com/boomy/smsgateway/SmsStatusReceiver.kt
   app/src/main/java/au/com/boomy/smsgateway/SmsSender.kt      (SIM selection + sending, UI-free)
   app/src/main/java/au/com/boomy/smsgateway/Schedule.kt       (schedules, alarms, notifications, boot receiver)
