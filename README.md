@@ -66,10 +66,38 @@ Notes:
 3. Commit the files to your `feature` branch.
 4. Open the repository's **Actions** tab and select **Build Android SMS Gateway APK**.
 5. Choose **Run workflow** on the `feature` branch.
-6. When the run completes, open it and download the `boomy-sms-gateway-debug-apk` artifact.
-7. Extract the artifact ZIP on your Android phone. Install `app-debug.apk`.
+6. When the run completes, open it and download the `boomy-sms-gateway-apk` artifact.
+7. Extract the artifact ZIP on your Android phone. Install `app-release.apk`.
 
 The workflow also runs automatically when files under `android-sms-gateway/` or the workflow itself are pushed.
+
+## Signing (so updates keep your data)
+
+Android only installs an update over an existing app if both are signed with the **same key**. Debug builds get a new random key each CI run, which is why updates forced an uninstall. Builds are now signed with your own key, stored in GitHub secrets.
+
+One-time setup, on your computer (needs Java's `keytool`):
+
+```
+keytool -genkeypair -v -keystore boomy-release.jks -alias boomy -keyalg RSA -keysize 2048 -validity 10000
+base64 -w0 boomy-release.jks     # macOS: base64 -i boomy-release.jks
+```
+
+In the repo go to Settings > Secrets and variables > Actions and add:
+
+| Secret | Value |
+|---|---|
+| `ANDROID_KEYSTORE_B64` | the base64 output |
+| `ANDROID_KEYSTORE_PASSWORD` | the keystore password you chose |
+| `ANDROID_KEY_ALIAS` | `boomy` |
+| `ANDROID_KEY_PASSWORD` | the key password (same as the keystore password if you pressed Enter) |
+
+Keep `boomy-release.jks` and its passwords in a password manager **and never commit them**. If you lose the key, the next update needs an uninstall again. Bump `versionCode` in `app/build.gradle.kts` for every build you want to install as an update.
+
+Moving from an old debug build to the first signed build needs one last uninstall, because the key changes once.
+
+## App icon
+
+The launcher icon is an adaptive icon (`res/mipmap-anydpi-v26`, `res/drawable/ic_launcher_foreground.xml`, colour in `res/values/colors.xml`). Change the colour or the drawing there.
 
 ## Android installation and SMS permission notes
 

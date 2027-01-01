@@ -33,14 +33,44 @@ jobs:
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
+      - name: Check signing secrets are set
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          PW: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          AL: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KP: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          for v in KS PW AL KP; do
+            if [ -z "${!v}" ]; then echo "::error::Missing signing secret ($v). See README: Signing."; exit 1; fi
+          done
+
+      - name: Decode keystore
+        env:
+          KS: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: echo "$KS" | base64 -d > "$RUNNER_TEMP/release.jks"
+
+      - name: Build signed release APK
         working-directory: android-sms-gateway
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle --no-daemon --stacktrace :app:assembleRelease
+
+      - name: Verify APK signature
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/apksigner" verify --print-certs android-sms-gateway/app/build/outputs/apk/release/app-release.apk | grep -E "SHA-256|verified|Verifies"
+
+      - name: Delete keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.jks"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: boomy-sms-gateway-debug-apk
-          path: android-sms-gateway/app/build/outputs/apk/debug/app-debug.apk
+          name: boomy-sms-gateway-apk
+          path: android-sms-gateway/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 14
