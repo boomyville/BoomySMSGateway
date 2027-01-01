@@ -57,8 +57,21 @@ data class Schedule(
     val lastRun: Long = 0L,
     val lastStatus: String = "",
     /** When a send that fell outside the allowed sending times will be retried; 0 when nothing is held. */
-    val retryAt: Long = 0L
+    val retryAt: Long = 0L,
+    /** The reschedule test (Dev screen): sends ignore the allowed sending times and every run is recorded. */
+    val isTest: Boolean = false,
+    /** When above 0 the timetable repeats every this many minutes instead of using [frequency]. */
+    val intervalMinutes: Long = 0L,
+    /** Stop after this many timetable slots; 0 means no limit. */
+    val runLimit: Int = 0,
+    /** Timetable slots used so far (sent, held or skipped). */
+    val runCount: Int = 0
 ) {
+    /** The next timetable slot strictly after [now], or null when the schedule does not repeat. */
+    fun nextRunAfter(anchor: Long, now: Long): Long? =
+        if (intervalMinutes > 0L) ScheduleTestLogic.nextAfter(anchor, now, intervalMinutes * 60_000L)
+        else frequency.nextAfter(anchor, now)
+
     fun toJson(): JSONObject = JSONObject()
         .put("id", id)
         .put("number", number)
@@ -71,6 +84,10 @@ data class Schedule(
         .put("lastRun", lastRun)
         .put("lastStatus", lastStatus)
         .put("retryAt", retryAt)
+        .put("isTest", isTest)
+        .put("intervalMinutes", intervalMinutes)
+        .put("runLimit", runLimit)
+        .put("runCount", runCount)
 
     companion object {
         fun fromJson(o: JSONObject) = Schedule(
@@ -84,7 +101,11 @@ data class Schedule(
             enabled = o.optBoolean("enabled", true),
             lastRun = o.optLong("lastRun"),
             lastStatus = o.optString("lastStatus"),
-            retryAt = o.optLong("retryAt")
+            retryAt = o.optLong("retryAt"),
+            isTest = o.optBoolean("isTest", false),
+            intervalMinutes = o.optLong("intervalMinutes"),
+            runLimit = o.optInt("runLimit", 0),
+            runCount = o.optInt("runCount", 0)
         )
     }
 }
@@ -139,6 +160,48 @@ object ScheduleStore {
         val array = JSONArray()
         list.forEach { array.put(it.toJson()) }
         prefs(context).edit().putString(KEY, array.toString()).apply()
+    }
+}
+
+/** What happened to each run of the reschedule test, kept per test schedule. */
+object ScheduleTestLog {
+    private val lock = Any()
+
+    private fun key(id: String) = "testruns_$id"
+    private fun prefs(context: Context) = context.getSharedPreferences("gateway", Context.MODE_PRIVATE)
+
+    fun all(context: Context, id: String): List<TestRunRecord> = synchronized(lock) { read(context, id) }
+
+    fun add(context: Context, id: String, record: TestRunRecord) = synchronized(lock) {
+        val list = (read(context, id) + record).takeLast(ScheduleTestLogic.MAX_RUNS)
+        val array = JSONArray()
+        for (r in list) {
+            array.put(
+                JSONObject()
+                    .put("n", r.number).put("due", r.dueAt).put("fired", r.firedAt).put("status", r.status)
+                    .put("skipped", r.skippedSlots).put("idle", r.deviceIdle).put("bucket", r.standbyBucket)
+            )
+        }
+        prefs(context).edit().putString(key(id), array.toString()).apply()
+    }
+
+    fun clear(context: Context, id: String) = synchronized(lock) {
+        prefs(context).edit().remove(key(id)).apply()
+    }
+
+    private fun read(context: Context, id: String): List<TestRunRecord> = try {
+        val array = JSONArray(prefs(context).getString(key(id), "[]").orEmpty().ifBlank { "[]" })
+        (0 until array.length()).mapNotNull { i ->
+            array.optJSONObject(i)?.let {
+                TestRunRecord(
+                    number = it.optInt("n"), dueAt = it.optLong("due"), firedAt = it.optLong("fired"),
+                    status = it.optString("status"), skippedSlots = it.optInt("skipped"),
+                    deviceIdle = it.optBoolean("idle"), standbyBucket = it.optString("bucket")
+                )
+            }
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 }
 
@@ -256,8 +319,16 @@ object Scheduler {
         val now = System.currentTimeMillis()
         for (schedule in ScheduleStore.all(context)) {
             var current = schedule
-            if (current.enabled && current.nextRun <= now) {
-                val next = current.frequency.nextAfter(current.nextRun, now)
+            if (current.enabled && current.nextRun <= now && current.isTest) {
+                // The reschedule test wants to know about slots lost while the phone was off.
+                ScheduleTestLog.add(context, current.id, TestRunRecord(current.runCount + 1, current.nextRun, 0L, "phone was off or the app was stopped"))
+                val next = current.nextRunAfter(current.nextRun, now)
+                val finished = current.runLimit > 0 && current.runCount + 1 >= current.runLimit
+                current = current.copy(runCount = current.runCount + 1)
+                current = if (next == null || finished) current.copy(enabled = false) else current.copy(nextRun = next)
+                ScheduleStore.upsert(context, current)
+            } else if (current.enabled && current.nextRun <= now) {
+                val next = current.nextRunAfter(current.nextRun, now)
                 if (next == null) {
                     GatewayLog.append(context, "Scheduled one-off to ${ContactBook.masked(current.number)} was missed while the phone was off; marked finished")
                     current = current.copy(enabled = false)
@@ -291,15 +362,23 @@ object Scheduler {
             return
         }
         if (!schedule.enabled) return
-        val next = schedule.frequency.nextAfter(schedule.nextRun, System.currentTimeMillis())
+        val next = schedule.nextRunAfter(schedule.nextRun, System.currentTimeMillis())
+        val finished = schedule.runLimit > 0 && schedule.runCount + 1 >= schedule.runLimit
         schedule = ScheduleStore.update(app, id) {
-            if (next == null) it.copy(enabled = false) else it.copy(nextRun = next)
+            val counted = it.copy(runCount = it.runCount + 1)
+            if (next == null || finished) counted.copy(enabled = false) else counted.copy(nextRun = next)
         } ?: return
         armChain(app, schedule)
+        val skipped = if (schedule.isTest && next != null && schedule.intervalMinutes > 0L) {
+            ScheduleTestLogic.skippedSlots(dueAt, next, schedule.intervalMinutes * 60_000L)
+        } else {
+            0
+        }
 
         val now = System.currentTimeMillis()
         val settings = SendWindowStore.load(app)
-        if (!SendWindow.isAllowed(settings, now)) {
+        // The reschedule test is about Android's alarm handling, so it ignores the allowed sending times.
+        if (!schedule.isTest && !SendWindow.isAllowed(settings, now)) {
             holdOrAbort(app, schedule, settings, now, "Scheduled message")
             return
         }
@@ -308,7 +387,26 @@ object Scheduler {
             schedule = ScheduleStore.update(app, id) { it.copy(retryAt = 0L) } ?: return
             armRetry(app, schedule)
         }
-        deliver(app, schedule, "Scheduled message", dueAt)
+        if (schedule.isTest) deliverTest(app, schedule, dueAt, skipped)
+        else deliver(app, schedule, "Scheduled message", dueAt)
+    }
+
+    /** One run of the reschedule test: send, then record how late Android let the alarm fire. */
+    private fun deliverTest(app: Context, schedule: Schedule, dueAt: Long, skippedSlots: Int) {
+        val masked = ContactBook.masked(schedule.number)
+        val body = schedule.template.replace("{n}", schedule.runCount.toString()).replace("{time}", clockTime(dueAt))
+        val firedAt = System.currentTimeMillis()
+        val result = SmsSender.send(app, schedule.number, body, schedule.sim, SendMode.AUTO, "schedule-test")
+        val status = if (result.ok) "Submitted on ${result.simLabel}" else "Failed: ${result.error}"
+        val idle = Reliability.deviceIdle(app)
+        val bucket = Reliability.standbyBucketName(app)
+        ScheduleTestLog.add(app, schedule.id, TestRunRecord(schedule.runCount, dueAt, firedAt, status, skippedSlots, idle, bucket))
+        val late = firedAt - dueAt
+        val timing = if (late > ScheduleTestLogic.ON_TIME_LEEWAY_MS) "${ScheduleTestLogic.duration(late)} late" else "on time"
+        val lost = if (skippedSlots > 0) ", $skippedSlots slot(s) skipped" else ""
+        GatewayLog.append(app, "Schedule test #${schedule.runCount} to $masked: $timing$lost (${if (idle) "Doze" else "awake"}, ${bucket.ifBlank { "bucket ?" }}); $status")
+        ScheduleStore.update(app, schedule.id) { it.copy(lastRun = firedAt, lastStatus = status) }
+        ScheduleNotifier.show(app, "Schedule test #${schedule.runCount}: $timing", "To $masked \u00b7 $status")
     }
 
     /** Handles the one-off retry alarm for a send that was held outside the allowed sending times. */

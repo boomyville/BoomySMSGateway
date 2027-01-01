@@ -64,6 +64,18 @@ class MainActivity : Activity() {
     private lateinit var keyView: TextView
     private lateinit var reminderSummary: TextView
     private var scheduleStart: Calendar = defaultStart()
+    private var testStart: Calendar = Calendar.getInstance().apply {
+        add(Calendar.MINUTE, 2)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    private lateinit var testNumber: EditText
+    private lateinit var testMessage: EditText
+    private lateinit var testStartButton: Button
+    private lateinit var testInterval: Spinner
+    private lateinit var testRepeat: Spinner
+    private lateinit var testCount: EditText
+    private lateinit var testReport: TextView
 
     private val templates = listOf(
         "Choose a template…",
@@ -128,6 +140,7 @@ class MainActivity : Activity() {
                 refreshLogs()
                 refreshSimSection()
                 refreshSchedules()
+                refreshScheduleTest()
                 refreshReliability()
                 Scheduler.rearmUpcoming(this)
                 ReminderScheduler.arm(this)
@@ -422,6 +435,8 @@ class MainActivity : Activity() {
         page.addView(scheduleList)
         refreshSchedules()
 
+        addScheduleTestSection(page)
+
         page.addView(section("Internet diagnostics"))
         page.addView(button("Test HTTPS access to Google") { testInternet() })
         page.addView(button("Copy curl command") {
@@ -471,6 +486,198 @@ class MainActivity : Activity() {
             appendLog("Log cleared")
         })
         refreshLogs()
+    }
+
+    // ── Reschedule test: does Android delay or block repeated alarms? ──
+
+    private val testIntervals = listOf(5, 15, 30, 60, 120)
+
+    private fun addScheduleTestSection(page: LinearLayout) {
+        page.addView(section("Reschedule test"))
+        page.addView(text(
+            "Checks whether Android lets this app's repeating alarms fire on time. It uses the same alarm chain as real scheduled messages " +
+                "(each run sets the next one), sends a real SMS to the number below, and records how late every run was. " +
+                "It ignores safe sending times, and uses the SIM chosen under Send from SIM. Carrier charges may apply.",
+            12f
+        ))
+        testNumber = edit("Test mobile number").apply {
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+            setText(prefs.getString("test_number", "").orEmpty())
+        }
+        page.addView(testNumber)
+        testMessage = edit("Test message").apply {
+            setText(prefs.getString("test_message", "Boomy schedule test {n} (due {time})").orEmpty())
+            minLines = 2
+            gravity = android.view.Gravity.TOP
+        }
+        page.addView(testMessage)
+        page.addView(text("{n} is the run number and {time} is the time it was due.", 12f))
+        testStartButton = button("") {
+            pickDateTime(testStart) { picked ->
+                testStart = picked
+                updateTestStartButton()
+            }
+        }
+        page.addView(testStartButton)
+        updateTestStartButton()
+
+        page.addView(text("Repeat every", 13f, true))
+        testInterval = Spinner(this)
+        testInterval.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, testIntervals.map { if (it < 60) "$it minutes" else "${it / 60} hour${if (it >= 120) "s" else ""}" })
+        testInterval.setSelection(testIntervals.indexOf(prefs.getInt("test_interval", 60)).coerceAtLeast(0))
+        page.addView(testInterval)
+        page.addView(text("How many times", 13f, true))
+        testRepeat = Spinner(this)
+        testRepeat.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("Once", "A set number of times", "Ongoing until I stop it"))
+        testRepeat.setSelection(prefs.getInt("test_repeat", 1).coerceIn(0, 2))
+        page.addView(testRepeat)
+        testCount = edit("Number of messages").apply {
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(prefs.getInt("test_count", 6).toString())
+        }
+        page.addView(testCount)
+
+        page.addView(button("Start test\u2026") { confirmStartScheduleTest() })
+        testReport = text("", 12f)
+        page.addView(testReport)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val weight = { LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f) }
+        row.addView(button("Refresh") { refreshScheduleTest() }, weight())
+        row.addView(button("Stop") { stopScheduleTest() }, weight())
+        row.addView(button("Clear") { clearScheduleTest() }, weight())
+        page.addView(row)
+        page.addView(button("Copy report") { copyText(testReport.text.toString()); toast("Report copied") })
+        refreshScheduleTest()
+    }
+
+    private fun updateTestStartButton() {
+        testStartButton.text = "First message: ${formatTime(testStart.timeInMillis)} (tap to change)"
+    }
+
+    /** Date then time picker for an arbitrary starting value. */
+    private fun pickDateTime(initial: Calendar, onPicked: (Calendar) -> Unit) {
+        DatePickerDialog(this, { _, year, month, day ->
+            TimePickerDialog(this, { _, hour, minute ->
+                onPicked(Calendar.getInstance().apply {
+                    set(year, month, day, hour, minute, 0)
+                    set(Calendar.MILLISECOND, 0)
+                })
+            }, initial.get(Calendar.HOUR_OF_DAY), initial.get(Calendar.MINUTE), true).show()
+        }, initial.get(Calendar.YEAR), initial.get(Calendar.MONTH), initial.get(Calendar.DAY_OF_MONTH)).show()
+    }
+
+    private fun confirmStartScheduleTest() {
+        val number = ReminderRules.smsNumber(testNumber.text.toString())
+        val message = testMessage.text.toString().trim()
+        val repeat = testRepeat.selectedItemPosition.coerceIn(0, 2)
+        val count = testCount.text.toString().trim().toIntOrNull() ?: 0
+        val minutes = testIntervals.getOrElse(testInterval.selectedItemPosition) { 60 }
+        when {
+            number == null -> return toast("Enter the mobile number to text")
+            message.isBlank() -> return toast("Enter a test message")
+            repeat == 1 && count !in 1..ScheduleTestLogic.MAX_RUNS -> return toast("Number of messages must be 1 to ${ScheduleTestLogic.MAX_RUNS}")
+            testStart.timeInMillis < System.currentTimeMillis() + 20_000L -> return toast("Pick a first-message time at least a minute from now")
+        }
+        val missing = missingPermissions()
+        if (missing.isNotEmpty()) {
+            requestPermissions(missing.toTypedArray(), REQUEST_SCHEDULE)
+            toast("Allow the permissions, then tap Start test again")
+            return
+        }
+        val plan = when (repeat) {
+            0 -> "1 message"
+            1 -> "$count messages, one every $minutes minutes"
+            else -> "a message every $minutes minutes until you press Stop (at most ${ScheduleTestLogic.MAX_RUNS})"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Start the reschedule test?")
+            .setMessage("This sends real SMS to ${masked(number)}: $plan, starting ${formatTime(testStart.timeInMillis)}. The results show how late Android let each one fire. Carrier charges may apply.")
+            .setPositiveButton("Start") { _, _ -> startScheduleTest(number, message, repeat, count, minutes) }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun startScheduleTest(number: String, message: String, repeat: Int, count: Int, minutes: Int) {
+        prefs.edit()
+            .putString("test_number", testNumber.text.toString().trim())
+            .putString("test_message", message)
+            .putInt("test_interval", minutes)
+            .putInt("test_repeat", repeat)
+            .putInt("test_count", count.coerceAtLeast(1))
+            .apply()
+        Scheduler.cancel(this, TEST_SCHEDULE_ID)
+        ScheduleStore.remove(this, TEST_SCHEDULE_ID)
+        ScheduleTestLog.clear(this, TEST_SCHEDULE_ID)
+        val limit = when (repeat) {
+            0 -> 1
+            1 -> count
+            else -> ScheduleTestLogic.MAX_RUNS
+        }
+        val schedule = Schedule(
+            id = TEST_SCHEDULE_ID,
+            number = number,
+            nickname = "",
+            template = message,
+            sim = currentSimChoice(),
+            frequency = Frequency.ONCE,
+            nextRun = testStart.timeInMillis,
+            enabled = true,
+            isTest = true,
+            intervalMinutes = if (limit == 1) 0L else minutes.toLong(),
+            runLimit = limit
+        )
+        ScheduleStore.upsert(this, schedule)
+        Scheduler.arm(this, schedule)
+        appendLog("Reschedule test started: $limit run(s) to ${masked(number)}, every $minutes minutes, first ${formatTime(schedule.nextRun)} on ${schedule.sim.label}")
+        appendLog("Test conditions: ${testEnvironment()}")
+        refreshScheduleTest()
+        toast("Test started. Leave the phone alone and check back later.")
+    }
+
+    private fun stopScheduleTest() {
+        val s = ScheduleStore.get(this, TEST_SCHEDULE_ID) ?: return toast("No test to stop")
+        Scheduler.cancel(this, s.id)
+        ScheduleStore.update(this, s.id) { it.copy(enabled = false) }
+        appendLog("Reschedule test stopped after ${s.runCount} slot(s)")
+        refreshScheduleTest()
+    }
+
+    private fun clearScheduleTest() {
+        Scheduler.cancel(this, TEST_SCHEDULE_ID)
+        ScheduleStore.remove(this, TEST_SCHEDULE_ID)
+        ScheduleTestLog.clear(this, TEST_SCHEDULE_ID)
+        appendLog("Reschedule test results cleared")
+        refreshScheduleTest()
+    }
+
+    private fun testEnvironment(): String {
+        fun mark(ok: Boolean, good: String, bad: String) = if (ok) good else bad
+        return "Exact alarms " + mark(Reliability.exactAlarmsAllowed(this), "allowed", "NOT allowed") +
+            "; battery " + mark(Reliability.batteryUnrestricted(this), "unrestricted", "restricted (Android may delay alarms)") +
+            "; notifications " + mark(Reliability.notificationsEnabled(this), "on", "off")
+    }
+
+    private fun refreshScheduleTest() {
+        if (!::testReport.isInitialized) return
+        val s = ScheduleStore.get(this, TEST_SCHEDULE_ID)
+        if (s == null) {
+            testReport.text = "No test recorded yet."
+            return
+        }
+        val now = System.currentTimeMillis()
+        val records = ScheduleTestLog.all(this, TEST_SCHEDULE_ID)
+        val overdue = if (s.enabled && s.nextRun < now) now - s.nextRun else 0L
+        val state = when {
+            s.enabled -> "RUNNING. Next message due ${formatTime(s.nextRun)}."
+            s.runLimit > 0 && s.runCount >= s.runLimit -> "FINISHED."
+            else -> "STOPPED."
+        }
+        val planned = if (s.runLimit == ScheduleTestLogic.MAX_RUNS) 0 else s.runLimit
+        val every = if (s.intervalMinutes > 0L) " every ${s.intervalMinutes} min" else ""
+        testReport.text = "Test to ${masked(s.number)}$every: $state\n" +
+            ScheduleTestLogic.report(records, planned, overdue, testEnvironment())
     }
 
     // ── Appointment reminders: shared pieces ──
@@ -1073,7 +1280,7 @@ class MainActivity : Activity() {
 
     private fun refreshSchedules() {
         scheduleList.removeAllViews()
-        val schedules = ScheduleStore.all(this)
+        val schedules = ScheduleStore.all(this).filter { !it.isTest }
         if (schedules.isEmpty()) {
             scheduleList.addView(text("No scheduled messages yet.", 12f))
             return
@@ -1228,6 +1435,7 @@ class MainActivity : Activity() {
         private const val COLOR_LIVE = 0xFF2E7D32.toInt()
         private const val COLOR_TEST = 0xFFEF6C00.toInt()
         private const val COLOR_DEV = 0xFF455A64.toInt()
+        private const val TEST_SCHEDULE_ID = "schedule-test"
         private const val REQUEST_SMS = 4102
         private const val REQUEST_PHONE = 4103
         private const val REQUEST_SCHEDULE = 4104

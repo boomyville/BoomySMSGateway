@@ -1,4 +1,4 @@
-# Boomy SMS Gateway — Android test app (v0.5)
+# Boomy SMS Gateway — Android test app (v0.5.1)
 
 This is the first, standalone Android diagnostic app for testing SMS sending from an Android phone. From v0.4 it can read appointments from the Boomy Appointments website and text reminders (see *Appointment reminders* below). It does not report results back to the website yet.
 
@@ -29,6 +29,17 @@ The Live and Test screens both show an SMS-permission row if Android has not yet
 - HTTPS connectivity test against Google's `generate_204` endpoint, including HTTP status and elapsed time.
 - Copyable equivalent curl command.
 - On-device diagnostic log with copy/clear controls. Phone numbers are masked in logs and message bodies are not logged.
+
+## Reschedule test (Dev screen)
+
+Checks whether Android delays or blocks a repeating alarm chain, which is how scheduled messages are sent.
+
+1. Open **Dev > Reschedule test**. Enter a mobile number and a message. `{n}` becomes the run number and `{time}` the time the run was due.
+2. Pick a start time, an interval (5 min to 2 h) and repeats: once, a set number of times, or ongoing (stops after 500 runs or when you press Stop).
+3. Press **Start test**. Each run sends a real SMS and records when it was due, when it fired, how late it was, any skipped slots, whether the phone was in Doze and its app standby bucket.
+4. **Copy report** gives a summary you can paste. Safe sending times do not apply to the test.
+
+Notes: in Doze, Android allows roughly one exact alarm per 9 minutes per app, so 5 minute intervals may show lateness. That is the behaviour the test is meant to expose. Use a number you own, because it sends real texts.
 
 ## Appointment reminders
 

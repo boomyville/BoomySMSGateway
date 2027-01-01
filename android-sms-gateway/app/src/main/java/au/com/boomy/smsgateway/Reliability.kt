@@ -1,6 +1,7 @@
 package au.com.boomy.smsgateway
 
 import android.app.NotificationManager
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -22,6 +23,29 @@ object Reliability {
 
     fun notificationsEnabled(context: Context): Boolean =
         context.getSystemService(NotificationManager::class.java)?.areNotificationsEnabled() == true
+
+    /** True while Android is in Doze (deep idle), when it batches and delays background work. */
+    fun deviceIdle(context: Context): Boolean =
+        context.getSystemService(PowerManager::class.java)?.isDeviceIdleMode == true
+
+    /**
+     * The "standby bucket" Android has put this app in. The further from ACTIVE, the harder Android
+     * limits its alarms and background work. Empty when this Android version cannot say.
+     */
+    fun standbyBucketName(context: Context): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return ""
+        val bucket = context.getSystemService(UsageStatsManager::class.java)?.appStandbyBucket ?: return ""
+        return when (bucket) {
+            5 -> "EXEMPTED"
+            10 -> "ACTIVE"
+            20 -> "WORKING_SET"
+            30 -> "FREQUENT"
+            40 -> "RARE"
+            45 -> "RESTRICTED"
+            50 -> "NEVER"
+            else -> "bucket $bucket"
+        }
+    }
 
     private fun packageUri(context: Context) = Uri.parse("package:${context.packageName}")
 
