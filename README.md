@@ -4,9 +4,10 @@ This is the first, standalone Android diagnostic app for testing SMS sending fro
 
 ## Screens
 
-The app opens on a home screen with a banner and three buttons. The banner is **green LIVE** when reminders really go to every customer, **orange TEST MODE** when a dry run or a pilot mobile is active, and **grey OFF** when automatic sending is off.
+The app opens on a home screen with a banner and four buttons. The banner is **green LIVE** when reminders really go to every customer, **orange TEST MODE** when a dry run or a pilot mobile is active, and **grey OFF** when automatic sending is off.
 
 - **Live**: the real thing. Turn on daily reminders (turning on live mode asks you to confirm), choose today's or tomorrow's appointments, the time, the SIM and the message (with a preview for a sample customer). Also safe sending times, the connection to the website (address and this phone's public key) and the reliability settings. If reminders are still in test mode there is a **Go live** button that turns off the dry run and clears the pilot mobile after a confirmation.
+- **Daily summary**: one text a day to a staff mobile listing the day's appointments (times and first names only). See *Daily summary* below.
 - **Test**: pilot mobile, dry run switch, *Check appointments now (dry run)*, *Send to the pilot mobile now* (refuses to run without a pilot mobile, so it can never text everyone) and *Forget which appointments were already reminded*.
 - **Dev**: the original diagnostics: manual SMS (direct, multipart, open SMS app), saved contacts, SIM choice, scheduled messages, internet test and the log.
 
@@ -55,7 +56,33 @@ Notes:
 - If the website cannot be reached at the usual time the app tries again up to three times, 15 minutes apart. Reminders are only for the statuses booked, unconfirmed and confirmed. A single run sends at most 100 messages.
 - If the phone's clock is wrong, the website's reply includes its own time and the app corrects itself and retries once.
 - The log masks numbers. **Dry runs are the one exception** to "no message bodies in the log": they print the message text so you can check it.
-- The phone does not report results back to the website yet.
+- **Results go back to the website.** Every 15 minutes the phone sends a heartbeat (permissions, battery settings, last run, how many results are waiting), and after each reminder it reports *sent*, *delivered* or *failed*. The website shows ✉️ / ✅ / ⚠️ on the calendar appointment and a health status under Settings > SMS gateway. Nothing with a name, number or message text is sent. Reports that cannot be delivered (no signal, website down) wait on the phone, survive a reboot, and go out when it can reach the site. Switch it off, or send now, under *Status reports to the website* on the Live screen. The website must allow it for this phone (on for newly added devices; otherwise press *Allow status reports* there).
+- ✅ needs the carrier to send delivery receipts. If yours does not, reminders stay at ✉️, which still means Android handed the text to the network.
+- If Android reports a send failed (no service, radio off, ...), the reminder is forgotten from the "already reminded" list so the next run tries it again. A failed *delivery* is not retried automatically, because the text may well have arrived.
+
+## Daily summary
+
+A second, separate feature: once a day the phone texts **one staff mobile** a list of that day's appointments, for example:
+
+```
+Appointments Tue 5 Jan (3):
+9:30am Jane
+12:05pm Tom
+2:00pm Mei
+```
+
+Only the time and the **first name** are included. Surnames, numbers, appointment types and notes are never put in the text. Open **Daily summary** on the home screen.
+
+1. Enter the staff mobile. Pick today's or tomorrow's appointments and the time (10:00 by default).
+2. **Dry run is on by default.** Tap *Preview today's summary* to see exactly what would be sent (nothing is sent), then untick *Dry run* and tick *Send the summary automatically every day*.
+3. *Send summary now* sends straight away, ignoring Safe sending times. It asks first.
+
+Notes:
+- It uses the website connection, SIM and permissions set up for appointment reminders (Live screen).
+- Automatic runs obey **Safe sending times** and send each day **at most once**, so a retry or a second alarm never sends it twice. If the website cannot be reached, it tries again up to three times, 15 minutes apart. If the phone is off at the chosen time, that day is skipped, not sent late.
+- A day with no appointments still sends "none booked", so you know it ran.
+- More than 60 appointments are cut off with "+N more not listed".
+- Notifications and the normal log only say whether it was sent. In dry-run mode the log does contain the text (first names and times) so you can check it.
 
 ## Build an APK with GitHub Actions
 
@@ -105,7 +132,7 @@ The launcher icon is an adaptive icon (`res/mipmap-anydpi-v26`, `res/drawable/ic
 - Direct SMS needs the `SEND_SMS` permission. Android treats this as a restricted permission on some installation paths/devices. If Android refuses to grant it, do not assume toggling Developer Options will fix it; we will inspect the exact error and use ADB or another installation route if needed.
 - The app's **Open SMS app** method does not require the app to hold `SEND_SMS`; you send manually in your normal messaging app.
 - Test with your own phone number first. Your carrier may charge for SMS or apply fair-use limits.
-- A successful "SMS sent" callback means Android/carrier accepted the send request; it does not guarantee the recipient received it. Delivery reports are not requested in this initial test build.
+- A successful "SMS sent" callback means Android/carrier accepted the send request; it does not guarantee the recipient received it. Delivery receipts are requested only for appointment reminders (see Appointment reminders).
 
 ## Current scope / privacy
 
@@ -115,7 +142,7 @@ The launcher icon is an adaptive icon (`res/mipmap-anydpi-v26`, `res/drawable/ic
 - **Making scheduled sends reliable.** Android defers background alarms for apps it considers idle, which on some phones delays sends by hours overnight. The **Reliable scheduling** section shows three settings and buttons to fix them: allow exact alarms, set battery to unrestricted, and allow notifications. On Samsung phones also check Settings > Battery > Background usage limits and keep the app out of Sleeping apps / Deep sleeping apps. When a send fires more than two minutes after it was due, the log says how late it was.
 - Scheduled sends run from Android alarms. If the phone is off at the scheduled time the run is skipped, not sent late. Without the "alarms & reminders" permission Android may deliver sends a few minutes late.
 - Contacts without a nickname cannot be used with `{name}` templates, so the app never sends a masked number as a name.
-- Not built yet: reporting send results back to the website, and the website-triggered OTP push.
+- Not built yet: reading reply messages, and the website-triggered OTP push.
 
 ## Project layout
 

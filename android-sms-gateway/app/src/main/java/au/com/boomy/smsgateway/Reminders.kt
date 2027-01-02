@@ -121,7 +121,7 @@ object ReminderRunner {
                 GatewayLog.append(app, "$label: WOULD text ${ReminderRules.firstName(a.customerName)} ($masked) at ${ReminderRules.timeText(a.start)}: $body")
                 continue
             }
-            val outcome = SmsSender.send(app, number, body, settings.sim, SendMode.AUTO, "reminder")
+            val outcome = SmsSender.send(app, number, body, settings.sim, SendMode.AUTO, "reminder", ReportKey(a.id, a.start))
             if (outcome.ok) {
                 sent++
                 ReminderStore.markSent(app, ReminderRules.ledgerKey(a))
@@ -129,6 +129,7 @@ object ReminderRunner {
             } else {
                 failed++
                 GatewayLog.append(app, "$label: ${ReminderRules.firstName(a.customerName)} ($masked) failed: ${outcome.error}")
+                ReportTracker.submitFailed(app, ReportKey(a.id, a.start), outcome.code ?: "other")
             }
         }
 
@@ -137,6 +138,7 @@ object ReminderRunner {
         val summary = "${plan.size} appointment(s) on $target: $verb $sent, failed $failed$skippedText"
         GatewayLog.append(app, "$label: $summary")
         ReminderStore.setLastRun(app, "${stamp()} $summary")
+        ReportSender.flushAsync(app)
         ScheduleNotifier.show(app, if (failed > 0) "Appointment reminders: some failed" else "Appointment reminders", summary)
     }
 

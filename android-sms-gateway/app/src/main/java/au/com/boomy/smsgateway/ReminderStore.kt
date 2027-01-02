@@ -66,6 +66,15 @@ object ReminderStore {
         prefs(context).edit().putString("rem_ledger", ledger.toString()).apply()
     }
 
+    /** Forget that a reminder went out, because Android reported the send failed, so the next run tries it again. */
+    fun unmarkSent(context: Context, key: String) = synchronized(lock) {
+        val ledger = readLedger(context)
+        if (ledger.has(key)) {
+            ledger.remove(key)
+            prefs(context).edit().putString("rem_ledger", ledger.toString()).apply()
+        }
+    }
+
     fun clearLedger(context: Context) = synchronized(lock) {
         prefs(context).edit().remove("rem_ledger").apply()
     }
@@ -95,6 +104,9 @@ object ReminderStore {
     fun lastRun(context: Context): String = prefs(context).getString("rem_last_run", "").orEmpty()
 
     fun setLastRun(context: Context, value: String) {
-        prefs(context).edit().putString("rem_last_run", value).apply()
+        prefs(context).edit().putString("rem_last_run", value).putLong("rem_last_run_at", System.currentTimeMillis()).apply()
     }
+
+    /** When the last run finished (epoch milliseconds), or 0. */
+    fun lastRunAt(context: Context): Long = prefs(context).getLong("rem_last_run_at", 0L)
 }

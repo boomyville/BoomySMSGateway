@@ -7,6 +7,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+/** The answer to a POST: [status] 0 means the request never reached the server ([error] says why). */
+data class PostResult(val status: Int, val json: JSONObject?, val error: String?)
+
 sealed class FetchResult {
     data class Ok(val appointments: List<ApiAppointment>, val total: Int) : FetchResult()
     data class Failed(val message: String) : FetchResult()
@@ -91,15 +94,63 @@ object GatewayClient {
         }
     }
 
-    private fun get(url: String, token: String): Pair<Int, String> {
+    /**
+     * Sends [body] as JSON to the gateway API's [action] (heartbeat, reminder_status). Signed like [fetch],
+     * with the same one-time clock correction. Blocking: call from a background thread.
+     */
+    fun post(context: Context, serverUrl: String, action: String, body: JSONObject): PostResult {
+        val app = context.applicationContext
+        val endpoint = endpointFor(serverUrl) ?: return PostResult(0, null, "Server address must be an https:// address")
+        val url = endpoint + (if (endpoint.contains('?')) "&" else "?") + "action=" + action
+        var triedClockFix = false
+        while (true) {
+            val offset = prefs(app).getLong("api_clock_offset", 0L)
+            val token = try {
+                GatewayKeys.newToken(System.currentTimeMillis() / 1000 + offset)
+            } catch (e: Exception) {
+                return PostResult(0, null, "Could not sign the request: ${e.javaClass.simpleName}")
+            }
+            val (status, text) = try {
+                http("POST", url, token, body.toString())
+            } catch (e: java.net.UnknownHostException) {
+                return PostResult(0, null, "Cannot find the server")
+            } catch (e: java.net.SocketTimeoutException) {
+                return PostResult(0, null, "Server did not answer in time")
+            } catch (e: Exception) {
+                return PostResult(0, null, "${e.javaClass.simpleName}: ${e.message}")
+            }
+            val json = try { JSONObject(text) } catch (_: Exception) { null }
+            if (status == 401 && !triedClockFix) {
+                val serverTime = json?.optLong("server_time", 0L) ?: 0L
+                val newOffset = serverTime - System.currentTimeMillis() / 1000
+                if (serverTime > 0L && kotlin.math.abs(newOffset - offset) > 5) {
+                    triedClockFix = true
+                    prefs(app).edit().putLong("api_clock_offset", newOffset).apply()
+                    continue
+                }
+            }
+            return PostResult(status, json, null)
+        }
+    }
+
+    private fun get(url: String, token: String): Pair<Int, String> = http("GET", url, token, null)
+
+    private fun http(method: String, url: String, token: String, body: String?): Pair<Int, String> {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
-            conn.requestMethod = "GET"
+            conn.requestMethod = method
             conn.connectTimeout = CONNECT_TIMEOUT_MS
             conn.readTimeout = READ_TIMEOUT_MS
             conn.instanceFollowRedirects = false // a redirect would drop the https guarantee or leak the token
             conn.setRequestProperty("Authorization", "Bearer $token")
             conn.setRequestProperty("Accept", "application/json")
+            if (body != null) {
+                val bytes = body.toByteArray(Charsets.UTF_8)
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                conn.setFixedLengthStreamingMode(bytes.size)
+                conn.outputStream.use { it.write(bytes) }
+            }
             val status = conn.responseCode
             val stream = if (status >= 400) conn.errorStream else conn.inputStream
             val out = ByteArrayOutputStream()

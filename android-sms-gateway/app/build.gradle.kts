@@ -11,8 +11,8 @@ android {
         applicationId = "au.com.boomy.smsgateway"
         minSdk = 26
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.5.2"
+        versionCode = 9
+        versionName = "0.7.0"
     }
 
     // Release signing. The key comes from environment variables (set by the GitHub Actions workflow),

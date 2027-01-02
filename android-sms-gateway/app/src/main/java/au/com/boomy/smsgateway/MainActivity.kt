@@ -30,6 +30,7 @@ import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
+import java.time.LocalDate
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
@@ -77,6 +78,12 @@ class MainActivity : Activity() {
     private lateinit var testCount: EditText
     private lateinit var testReport: TextView
 
+    private val SUMMARY_SAMPLE = listOf(
+        ApiAppointment(1, "2027-01-05T09:30:00+11:00", "booked", "Eye test", "Dr Optic", "Jane Citizen", "0412 345 678"),
+        ApiAppointment(2, "2027-01-05T10:15:00+11:00", "confirmed", "Eye test", "Dr Optic", "Tom Brown", "0498 765 432"),
+        ApiAppointment(3, "2027-01-05T14:00:00+11:00", "booked", "Contact lens", "Dr Optic", "Mei Lin Wong", "0400 111 222")
+    )
+
     private val templates = listOf(
         "Choose a template…",
         "Boomy test: this is a test SMS. No action is required.",
@@ -87,7 +94,7 @@ class MainActivity : Activity() {
 
     // ── Screens: Home, Live, Test, Dev ──
 
-    private enum class Screen { HOME, LIVE, TEST, DEV }
+    private enum class Screen { HOME, LIVE, SUMMARY, TEST, DEV }
 
     private var screen = Screen.HOME
     /** Saves any text boxes on the current screen; called before leaving it or when the app is paused. */
@@ -100,6 +107,9 @@ class MainActivity : Activity() {
         val saved = savedInstanceState?.getString("screen")
         show(Screen.entries.firstOrNull { it.name == saved } ?: Screen.HOME)
         appendLog("App started; Android ${android.os.Build.VERSION.RELEASE}; device ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}")
+        HeartbeatScheduler.arm(this)
+        HeartbeatScheduler.sendIfStale(this)
+        SummaryScheduler.arm(this)
     }
 
     override fun onPause() {
@@ -129,6 +139,13 @@ class MainActivity : Activity() {
                 ReminderScheduler.arm(this) // exact alarms may just have been allowed
                 refreshReminderSummary()
                 refreshPermissionRow()
+                refreshStatusSection()
+                refreshLogs()
+            }
+            Screen.SUMMARY -> {
+                SummaryScheduler.arm(this) // exact alarms may just have been allowed
+                refreshPermissionRow()
+                refreshSummaryStatus()
                 refreshLogs()
             }
             Screen.TEST -> {
@@ -163,6 +180,7 @@ class MainActivity : Activity() {
         when (target) {
             Screen.HOME -> buildHome(page)
             Screen.LIVE -> buildLive(page)
+            Screen.SUMMARY -> buildSummary(page)
             Screen.TEST -> buildTest(page)
             Screen.DEV -> buildDev(page)
         }
@@ -181,6 +199,7 @@ class MainActivity : Activity() {
         page.addView(text("Version ${appVersion()}", 12f))
         page.addSpaced(newBanner(), 6)
         page.addSpaced(bigButton("Live", "Real reminders to customers: schedule, message, connection", COLOR_LIVE) { show(Screen.LIVE) }, 16)
+        page.addSpaced(bigButton("Daily summary", "One text each morning to a staff mobile: the day's appointments", COLOR_SUMMARY) { show(Screen.SUMMARY) }, 12)
         page.addSpaced(bigButton("Test", "Try it on one pilot customer, or do a dry run", COLOR_TEST) { show(Screen.TEST) }, 12)
         page.addSpaced(bigButton("Dev", "Diagnostics: manual SMS, schedules, internet test, logs", COLOR_DEV) { show(Screen.DEV) }, 12)
         val last = ReminderStore.lastRun(this)
@@ -269,6 +288,7 @@ class MainActivity : Activity() {
         page.addView(text("Website address", 13f, true))
         page.addView(url)
         addKeyControls(page)
+        addStatusSection(page)
 
         addReliabilitySection(page)
 
@@ -306,6 +326,146 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    // ── Daily summary ──
+
+    private lateinit var summaryStatus: TextView
+
+    private fun updateSummary(change: (SummarySettings) -> SummarySettings) {
+        val old = SummaryStore.load(this)
+        val new = change(old)
+        if (new == old) return
+        SummaryStore.save(this, new)
+        SummaryScheduler.arm(this)
+        if (::summaryStatus.isInitialized) refreshSummaryStatus()
+    }
+
+    private fun buildSummary(page: LinearLayout) {
+        subHeader(page, "Daily summary", "Texts ONE staff mobile a list of the day's appointments, each as a time and a first name. Surnames, numbers and details are left out.")
+        val s = SummaryStore.load(this)
+
+        addPermissionRow(page)
+
+        page.addView(section("Who gets it"))
+        val number = edit("Staff mobile, e.g. 0412 345 678").apply {
+            setText(s.number)
+            inputType = android.text.InputType.TYPE_CLASS_PHONE
+            setSingleLine(true)
+        }
+        page.addView(number)
+        page.addView(text("Sent from the same SIM as appointment reminders (Live screen). The appointments come from the website connection set up on the Live screen.", 12f))
+
+        page.addView(section("When"))
+        val enabledBox = CheckBox(this).apply {
+            text = "Send the summary automatically every day"
+            isChecked = s.enabled
+        }
+        enabledBox.setOnCheckedChangeListener { _, checked ->
+            if (checked && ReminderRules.smsNumber(number.text.toString()) == null) {
+                enabledBox.isChecked = false
+                toast("Enter the staff mobile first")
+                return@setOnCheckedChangeListener
+            }
+            updateSummary { it.copy(enabled = checked, number = number.text.toString().trim()) }
+        }
+        page.addView(enabledBox)
+        page.addView(Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("Today's appointments", "Tomorrow's appointments"))
+            setSelection(s.dayOffset.coerceIn(0, 1))
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    updateSummary { it.copy(dayOffset = position.coerceIn(0, 1)) }
+                }
+            }
+        })
+        val timeButton = Button(this).apply { isAllCaps = false }
+        fun timeLabel(minutes: Int) = "Send at: ${clock(minutes)} (tap to change)"
+        timeButton.text = timeLabel(s.minuteOfDay)
+        timeButton.setOnClickListener {
+            pickMinutes(SummaryStore.load(this).minuteOfDay) { minutes ->
+                updateSummary { it.copy(minuteOfDay = minutes) }
+                timeButton.text = timeLabel(minutes)
+            }
+        }
+        page.addView(timeButton)
+        val dryBox = CheckBox(this).apply {
+            text = "Dry run: write the summary to the log but send nothing"
+            isChecked = s.dryRun
+        }
+        dryBox.setOnCheckedChangeListener { _, checked -> updateSummary { it.copy(dryRun = checked) } }
+        page.addView(dryBox)
+        page.addView(text("Automatic sends obey Safe sending times (Live screen) and send each day at most once. If the phone is off at the chosen time, that day is skipped.", 12f))
+
+        page.addView(section("Example"))
+        page.addView(text(SummaryRules.body(LocalDate.now().plusDays(s.dayOffset.toLong()), SUMMARY_SAMPLE), 13f))
+
+        page.addView(section("Try it"))
+        page.addView(button("Preview today's summary (sends nothing)") {
+            flushEdits?.invoke()
+            toast("Checking\u2026")
+            executor.execute {
+                val result = SummaryRunner.preview(applicationContext)
+                runOnUiThread {
+                    val (title, body) = when (result) {
+                        is SummaryPreview.Ready -> "Summary for ${result.date}" to result.text
+                        is SummaryPreview.Failed -> "Could not get the appointments" to result.message
+                    }
+                    AlertDialog.Builder(this).setTitle(title).setMessage(body).setPositiveButton("OK", null).show()
+                }
+            }
+        })
+        page.addView(button("Send summary now\u2026") { confirmSendSummaryNow() })
+
+        page.addView(section("Status"))
+        summaryStatus = text("", 12f)
+        page.addView(summaryStatus)
+
+        addLogSection(page)
+
+        flushEdits = { updateSummary { it.copy(number = number.text.toString().trim()) } }
+        number.setOnFocusChangeListener { _, hasFocus -> if (!hasFocus) flushEdits?.invoke() }
+        refreshSummaryStatus()
+    }
+
+    private fun confirmSendSummaryNow() {
+        flushEdits?.invoke()
+        val s = SummaryStore.load(this)
+        val number = ReminderRules.smsNumber(s.number)
+        if (number == null) {
+            toast("Enter the staff mobile first")
+            return
+        }
+        val day = if (s.dayOffset == 0) "today's" else "tomorrow's"
+        val already = if (SummaryStore.lastSentDate(this) == SummaryRunner.targetFor(s).toString() && !s.dryRun)
+            "\nA summary for that day was already sent; this sends another." else ""
+        val what = if (s.dryRun) "Dry run is on, so this only writes to the log." else "This texts $day appointments (times and first names) to ${ContactBook.masked(number)}."
+        AlertDialog.Builder(this)
+            .setTitle("Send summary now?")
+            .setMessage("$what\nSafe sending times are ignored for this button.$already")
+            .setPositiveButton(if (s.dryRun) "Run" else "Send") { _, _ ->
+                SummaryRunner.runAsync(this, SummaryTrigger.MANUAL_SEND) { runOnUiThread { refreshLogs(); refreshSummaryStatus() } }
+                toast("Working\u2026")
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun refreshSummaryStatus() {
+        if (!::summaryStatus.isInitialized) return
+        val s = SummaryStore.load(this)
+        val lines = ArrayList<String>()
+        if (GatewayClient.endpointFor(ReminderStore.load(this).serverUrl) == null) lines.add("Enter your website's https:// address on the Live screen.")
+        val next = SummaryScheduler.nextRun(this)
+        lines.add(if (next != null) "Next automatic summary: ${SimpleDateFormat("EEE d MMM HH:mm", Locale.getDefault()).format(Date(next))}${if (s.dryRun) " (dry run)" else ""}" else "Automatic sending is off.")
+        val window = SendWindowStore.load(this)
+        if (next != null && !SendWindow.isAllowed(window, next)) {
+            lines.add("Warning: ${clock(s.minuteOfDay)} is outside your safe sending times, so the automatic run will be ${window.behaviour.label.lowercase(Locale.getDefault())}.")
+        }
+        val last = SummaryStore.lastRun(this)
+        lines.add(if (last.isNotBlank()) "Last run: $last" else "No summary run yet.")
+        summaryStatus.text = lines.joinToString("\n")
     }
 
     // ── Test ──
@@ -449,6 +609,57 @@ class MainActivity : Activity() {
         ))
         addLogSection(page)
         refreshContacts()
+    }
+
+    private lateinit var statusView: TextView
+
+    /** Whether the website is hearing from this phone, and whether reminder results are getting through. */
+    private fun addStatusSection(page: LinearLayout) {
+        page.addView(section("Status reports to the website"))
+        page.addView(text(
+            "Every 15 minutes the phone tells the website it is alive and healthy, and after each reminder it reports sent, delivered or failed so the calendar can show it. No names, numbers or message text are sent. " +
+                "The website must allow it for this phone (Settings > SMS gateway).",
+            12f
+        ))
+        val box = CheckBox(this).apply {
+            text = "Report status to the website"
+            isChecked = StatusStore.enabled(this@MainActivity)
+        }
+        box.setOnCheckedChangeListener { _, checked ->
+            StatusStore.setEnabled(this, checked)
+            HeartbeatScheduler.arm(this)
+            if (checked) HeartbeatScheduler.sendIfStale(this, olderThanMs = 0L)
+            refreshStatusSection()
+        }
+        page.addView(box)
+        statusView = text("", 12f)
+        page.addView(statusView)
+        page.addView(button("Send status now") {
+            toast("Sending\u2026")
+            executor.execute {
+                val outcome = Heartbeat.send(applicationContext)
+                runOnUiThread { toast(outcome); refreshStatusSection(); refreshLogs() }
+            }
+        })
+        page.addView(button("Send waiting reminder results now") {
+            executor.execute {
+                val outcome = ReportSender.flush(applicationContext)
+                runOnUiThread { toast(outcome); refreshStatusSection() }
+            }
+        })
+        refreshStatusSection()
+    }
+
+    private fun refreshStatusSection() {
+        if (!::statusView.isInitialized) return
+        val at = StatusStore.lastHeartbeatAt(this)
+        val beat = when {
+            !StatusStore.enabled(this) -> "Status reporting is off."
+            at == 0L -> "No heartbeat sent yet."
+            else -> "Last heartbeat ${SimpleDateFormat("EEE d MMM HH:mm", Locale.getDefault()).format(Date(at))}: ${StatusStore.lastHeartbeatText(this)}"
+        }
+        val reports = StatusStore.lastReportText(this).ifBlank { "No reminder results sent yet." }
+        statusView.text = "$beat\n$reports\nWaiting to send: ${ReportTracker.pendingCount(this)} reminder result(s)"
     }
 
     private fun addReliabilitySection(page: LinearLayout) {
@@ -724,6 +935,8 @@ class MainActivity : Activity() {
         if (new == old) return
         ReminderStore.save(this, new)
         ReminderScheduler.arm(this)
+        HeartbeatScheduler.arm(this)
+        if (new.serverUrl != old.serverUrl) HeartbeatScheduler.sendIfStale(this, olderThanMs = 0L)
         banner?.let { styleBanner(it) }
         if (::reminderSummary.isInitialized) refreshReminderSummary()
     }
@@ -832,6 +1045,7 @@ class MainActivity : Activity() {
                         try {
                             GatewayKeys.regenerate()
                             GatewayLog.append(applicationContext, "Gateway key regenerated; register the new public key on the website")
+                            HeartbeatScheduler.arm(applicationContext)
                         } catch (e: Exception) {
                             GatewayLog.append(applicationContext, "Could not regenerate key: ${e.message}")
                         }
@@ -1433,6 +1647,7 @@ class MainActivity : Activity() {
 
     companion object {
         private const val COLOR_LIVE = 0xFF2E7D32.toInt()
+        private const val COLOR_SUMMARY = 0xFF1E6F8C.toInt()
         private const val COLOR_TEST = 0xFFEF6C00.toInt()
         private const val COLOR_DEV = 0xFF455A64.toInt()
         private const val TEST_SCHEDULE_ID = "schedule-test"

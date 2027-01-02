@@ -524,6 +524,9 @@ class BootReceiver : BroadcastReceiver() {
             Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
                 Scheduler.rearmAll(context)
                 ReminderScheduler.rearm(context)
+                SummaryScheduler.arm(context)
+                HeartbeatScheduler.arm(context, inMs = 60_000L)
+                ReportSender.flushAsync(context) // anything that was waiting when the phone went off
             }
         }
     }

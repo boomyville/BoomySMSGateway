@@ -105,7 +105,8 @@ enum class SendMode {
     MULTIPART
 }
 
-data class SendResult(val ok: Boolean, val segments: Int, val simLabel: String, val error: String?)
+/** [code] is a fixed failure code (see [ReportLogic]) that is safe to report to the website. */
+data class SendResult(val ok: Boolean, val segments: Int, val simLabel: String, val error: String?, val code: String? = null)
 
 /**
  * Sends SMS through SmsManager on a chosen SIM. Has no UI dependencies so it can be called from the
@@ -120,16 +121,18 @@ object SmsSender {
         body: String,
         sim: SimChoice,
         mode: SendMode = SendMode.AUTO,
-        tag: String? = null
+        tag: String? = null,
+        /** When set, Android's sent and delivered callbacks for this text are reported to the website. */
+        report: ReportKey? = null
     ): SendResult {
         val app = context.applicationContext
         if (app.checkSelfPermission(Manifest.permission.SEND_SMS) != PackageManager.PERMISSION_GRANTED) {
-            return SendResult(false, 0, sim.label, "SEND_SMS permission is not granted")
+            return SendResult(false, 0, sim.label, "SEND_SMS permission is not granted", "no_permission")
         }
         val target = try {
             SimHelper.resolve(app, sim)
         } catch (e: IllegalStateException) {
-            return SendResult(false, 0, sim.label, e.message ?: "SIM unavailable")
+            return SendResult(false, 0, sim.label, e.message ?: "SIM unavailable", "sim_unavailable")
         }
 
         return try {
@@ -138,30 +141,37 @@ object SmsSender {
             val multipart = mode == SendMode.MULTIPART || parts.size > 1
             val callbackTag = if (tag == null) target.label else "${target.label}, $tag"
             val callbacks = ArrayList<PendingIntent>()
-            parts.forEachIndexed { index, _ ->
+            val deliveries = ArrayList<PendingIntent>()
+            fun callback(action: String, index: Int): PendingIntent {
                 val intent = Intent(app, SmsStatusReceiver::class.java)
-                    .setAction("au.com.boomy.smsgateway.SMS_SENT_$index")
+                    .setAction("au.com.boomy.smsgateway.$action$index")
                     .putExtra(SmsStatusReceiver.EXTRA_TAG, callbackTag)
-                callbacks.add(
-                    PendingIntent.getBroadcast(
-                        app,
-                        requestCodes.getAndIncrement(),
-                        intent,
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
+                    .putExtra(SmsStatusReceiver.EXTRA_PART, index)
+                if (report != null) intent.putExtra(SmsStatusReceiver.EXTRA_REPORT, report.text)
+                return PendingIntent.getBroadcast(
+                    app,
+                    requestCodes.getAndIncrement(),
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
                 )
             }
+            parts.forEachIndexed { index, _ ->
+                callbacks.add(callback("SMS_SENT_", index))
+                if (report != null) deliveries.add(callback("SMS_DELIVERED_", index))
+            }
+            // The tracking record must exist before Android can answer, or a fast callback would be lost.
+            if (report != null) ReportTracker.begin(app, report, parts.size)
             if (multipart) {
-                manager.sendMultipartTextMessage(number, null, parts, callbacks, null)
+                manager.sendMultipartTextMessage(number, null, parts, callbacks, if (report != null) deliveries else null)
             } else {
-                manager.sendTextMessage(number, null, body, callbacks.first(), null)
+                manager.sendTextMessage(number, null, body, callbacks.first(), deliveries.firstOrNull())
             }
             SimHelper.recordUsed(app, target.subscriptionId)
             SendResult(true, parts.size, target.label, null)
         } catch (e: SecurityException) {
-            SendResult(false, 0, target.label, "Android blocked SMS sending: ${e.message}")
+            SendResult(false, 0, target.label, "Android blocked SMS sending: ${e.message}", "no_permission")
         } catch (e: Exception) {
-            SendResult(false, 0, target.label, "${e.javaClass.simpleName}: ${e.message}")
+            SendResult(false, 0, target.label, "${e.javaClass.simpleName}: ${e.message}", "other")
         }
     }
 
