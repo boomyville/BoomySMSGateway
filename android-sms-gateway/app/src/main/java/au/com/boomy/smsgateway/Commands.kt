@@ -42,6 +42,12 @@ object CommandLogic {
     fun isHandled(text: String, id: Long): Boolean = id in decodeHandled(text)
 
     /** What the website is told when a job finishes: at most 200 characters, taken from the job's own one-line outcome. */
+    /** Whether a job's one-line outcome means the work happened. "Not run", "held", "aborted" and failures are reported as failed. */
+    fun succeeded(outcome: String): Boolean {
+        val t = outcome.lowercase()
+        return listOf("not run", "not sent", "held:", "aborted", "failed", "no valid", "no result").none { t.contains(it) }
+    }
+
     fun resultText(outcome: String): String = outcome.replace(Regex("\\s+"), " ").trim().take(200).ifBlank { "Finished" }
 }
 
@@ -170,7 +176,8 @@ object CommandRunner {
                 StatusStore.setHandledCommands(app, CommandLogic.addHandled(StatusStore.handledCommands(app), c.id))
                 GatewayLog.append(app, "Website asked: ${label(c.type)}")
                 val (ok, text) = try {
-                    true to run(app, c.type)
+                    val outcome = run(app, c.type)
+                    CommandLogic.succeeded(outcome) to outcome
                 } catch (e: Exception) {
                     false to "Crashed: ${e.javaClass.simpleName}"
                 }
@@ -192,15 +199,17 @@ object CommandRunner {
         else -> type
     }
 
-    /** Runs the job with the phone's own saved settings, so dry run and the template still apply. */
+    /** Runs the job with the phone's own saved settings, so dry run, the template and Safe sending times still apply. */
     private fun run(app: Context, type: String): String = when (type) {
         CommandLogic.RUN_REMINDERS -> {
-            ReminderRunner.run(app, ReminderTrigger.MANUAL_SEND)
-            ReminderStore.lastRun(app).ifBlank { "Ran" }
+            val before = ReminderStore.lastRun(app)
+            ReminderRunner.run(app, ReminderTrigger.REMOTE)
+            ReminderStore.lastRun(app).let { if (it.isBlank() || it == before) "no result was recorded" else it }
         }
         CommandLogic.RUN_SUMMARY -> {
-            SummaryRunner.run(app, SummaryTrigger.MANUAL_SEND)
-            SummaryStore.lastRun(app).ifBlank { "Ran" }
+            val before = SummaryStore.lastRun(app)
+            SummaryRunner.run(app, SummaryTrigger.REMOTE)
+            SummaryStore.lastRun(app).let { if (it.isBlank() || it == before) "no result was recorded" else it }
         }
         else -> "Unknown request"
     }

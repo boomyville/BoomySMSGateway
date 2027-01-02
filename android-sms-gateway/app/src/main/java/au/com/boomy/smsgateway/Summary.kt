@@ -97,7 +97,8 @@ object SummaryStore {
     fun setLastRun(context: Context, value: String) = prefs(context).edit().putString("sum_last_run", value).apply()
 }
 
-enum class SummaryTrigger { SCHEDULED, RETRY, MANUAL_SEND }
+/** REMOTE is a run the website asked for: it leaves the schedule alone but obeys Safe sending times and the once-a-day rule. */
+enum class SummaryTrigger { SCHEDULED, RETRY, MANUAL_SEND, REMOTE }
 
 /** The outcome of looking at a day without sending anything. */
 sealed class SummaryPreview {
@@ -142,7 +143,8 @@ object SummaryRunner {
 
     private fun runLocked(app: Context, trigger: SummaryTrigger) {
         val settings = SummaryStore.load(app)
-        val manual = trigger == SummaryTrigger.MANUAL_SEND
+        val remote = trigger == SummaryTrigger.REMOTE
+        val manual = trigger == SummaryTrigger.MANUAL_SEND || remote
         val savedTarget = SummaryStore.retryTarget(app)
         val target = if (trigger == SummaryTrigger.RETRY && savedTarget.isNotBlank()) {
             try { LocalDate.parse(savedTarget) } catch (_: Exception) { targetFor(settings) }
@@ -156,6 +158,17 @@ object SummaryRunner {
         if (number == null) {
             finish(app, label, "no valid summary mobile number is set", notify = true)
             return
+        }
+
+        if (remote) {
+            if (!SendWindow.isAllowed(SendWindowStore.load(app), System.currentTimeMillis())) {
+                finish(app, label, "not run: outside allowed sending times", notify = false)
+                return
+            }
+            if (!dry && SummaryStore.lastSentDate(app) == target.toString()) {
+                finish(app, label, "not sent: the summary for $target was already sent today", notify = false)
+                return
+            }
         }
 
         if (!manual) {

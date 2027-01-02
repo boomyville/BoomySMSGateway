@@ -11,7 +11,8 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 
-enum class ReminderTrigger { SCHEDULED, RETRY, MANUAL_SEND, MANUAL_DRY_RUN }
+/** REMOTE is a run the website asked for: like a manual run it leaves the schedule alone, but unlike one it obeys Safe sending times. */
+enum class ReminderTrigger { SCHEDULED, RETRY, MANUAL_SEND, MANUAL_DRY_RUN, REMOTE }
 
 /**
  * Fetches the appointments for one day from the website and texts a reminder for each.
@@ -48,7 +49,8 @@ object ReminderRunner {
 
     private fun runLocked(app: Context, trigger: ReminderTrigger) {
         val settings = ReminderStore.load(app)
-        val manual = trigger == ReminderTrigger.MANUAL_SEND || trigger == ReminderTrigger.MANUAL_DRY_RUN
+        val remote = trigger == ReminderTrigger.REMOTE
+        val manual = trigger == ReminderTrigger.MANUAL_SEND || trigger == ReminderTrigger.MANUAL_DRY_RUN || remote
         val dry = trigger == ReminderTrigger.MANUAL_DRY_RUN || settings.dryRun
 
         // A retry works on the day it was held for, not on "tomorrow" relative to when it finally runs.
@@ -60,6 +62,13 @@ object ReminderRunner {
         }
         val label = if (dry) "Appointment reminders (dry run)" else "Appointment reminders"
 
+        if (remote && !SendWindow.isAllowed(SendWindowStore.load(app), System.currentTimeMillis())) {
+            // Nothing is held or rescheduled: the person can press the button again at a better time.
+            val text = "not run: outside allowed sending times"
+            GatewayLog.append(app, "$label $text")
+            ReminderStore.setLastRun(app, "${stamp()} $text")
+            return
+        }
         if (!manual) {
             val now = System.currentTimeMillis()
             val window = SendWindowStore.load(app)
