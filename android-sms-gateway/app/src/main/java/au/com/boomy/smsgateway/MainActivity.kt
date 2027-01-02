@@ -617,7 +617,8 @@ class MainActivity : Activity() {
     private fun addStatusSection(page: LinearLayout) {
         page.addView(section("Status reports to the website"))
         page.addView(text(
-            "Every 15 minutes the phone tells the website it is alive and healthy, and after each reminder it reports sent, delivered or failed so the calendar can show it. No names, numbers or message text are sent. " +
+            "The phone regularly tells the website it is alive and healthy, and after each reminder it reports sent, delivered or failed so the calendar can show it. No names, numbers or message text are sent. " +
+                "The website can also ask this phone to run the reminders or the daily summary now. It only picks the job: the phone uses its own saved settings (including dry run) and the next check-in is when it finds out. " +
                 "The website must allow it for this phone (Settings > SMS gateway).",
             12f
         ))
@@ -632,6 +633,29 @@ class MainActivity : Activity() {
             refreshStatusSection()
         }
         page.addView(box)
+        page.addView(text("Check in with the website every", 13f, true))
+        page.addView(Spinner(this).apply {
+            val choices = StatusStore.INTERVAL_CHOICES
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, choices.map { if (it == 1) "1 minute" else "$it minutes" })
+            setSelection(choices.indexOf(StatusStore.intervalMinutes(this@MainActivity)).coerceAtLeast(choices.indexOf(StatusStore.DEFAULT_INTERVAL)))
+            onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+                override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    val minutes = choices[position]
+                    if (minutes == StatusStore.intervalMinutes(this@MainActivity)) return
+                    StatusStore.setIntervalMinutes(this@MainActivity, minutes)
+                    HeartbeatScheduler.arm(this@MainActivity)
+                    appendLog("Check-in interval set to $minutes minute(s)")
+                }
+            }
+        })
+        page.addView(text("Shorter means the website's \"run now\" buttons act sooner but uses more battery and data. 5 minutes is a good balance.", 12f))
+        val logBox = CheckBox(this).apply {
+            text = "Upload phone log (numbers masked, no message text)"
+            isChecked = StatusStore.uploadLogs(this@MainActivity)
+        }
+        logBox.setOnCheckedChangeListener { _, checked -> StatusStore.setUploadLogs(this, checked) }
+        page.addView(logBox)
         statusView = text("", 12f)
         page.addView(statusView)
         page.addView(button("Send status now") {
@@ -659,7 +683,9 @@ class MainActivity : Activity() {
             else -> "Last heartbeat ${SimpleDateFormat("EEE d MMM HH:mm", Locale.getDefault()).format(Date(at))}: ${StatusStore.lastHeartbeatText(this)}"
         }
         val reports = StatusStore.lastReportText(this).ifBlank { "No reminder results sent yet." }
-        statusView.text = "$beat\n$reports\nWaiting to send: ${ReportTracker.pendingCount(this)} reminder result(s)"
+        val cmd = StatusStore.commandText(this).ifBlank { "No requests from the website yet." }
+        val upload = if (StatusStore.uploadLogs(this)) StatusStore.lastLogUploadText(this).ifBlank { "Phone log not uploaded yet." } else "Phone log upload is off."
+        statusView.text = "$beat\n$reports\nWaiting to send: ${ReportTracker.pendingCount(this)} reminder result(s)\nLast website request: $cmd\n$upload"
     }
 
     private fun addReliabilitySection(page: LinearLayout) {

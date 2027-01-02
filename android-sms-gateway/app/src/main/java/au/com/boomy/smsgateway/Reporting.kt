@@ -32,6 +32,25 @@ object StatusStore {
         return changed
     }
 
+    /** How often the phone checks in, and so how often the website can hand it a job (1 to 60 minutes). */
+    val INTERVAL_CHOICES = listOf(1, 2, 5, 10, 15, 30, 60)
+    const val DEFAULT_INTERVAL = 5
+    fun intervalMinutes(context: Context): Int = prefs(context).getInt("hb_interval_min", DEFAULT_INTERVAL).coerceIn(1, 60)
+    fun setIntervalMinutes(context: Context, value: Int) = prefs(context).edit().putInt("hb_interval_min", value.coerceIn(1, 60)).apply()
+
+    /** Whether the masked phone log goes to the website. On by default. */
+    fun uploadLogs(context: Context): Boolean = prefs(context).getBoolean("log_upload", true)
+    fun setUploadLogs(context: Context, value: Boolean) = prefs(context).edit().putBoolean("log_upload", value).apply()
+    fun logMarker(context: Context): String = prefs(context).getString("log_marker", "").orEmpty()
+    fun setLogMarker(context: Context, value: String) = prefs(context).edit().putString("log_marker", value).apply()
+    fun lastLogUploadText(context: Context): String = prefs(context).getString("log_upload_text", "").orEmpty()
+    fun setLogUploadText(context: Context, value: String) = prefs(context).edit().putString("log_upload_text", value).apply()
+
+    fun handledCommands(context: Context): String = prefs(context).getString("cmd_handled", "").orEmpty()
+    fun setHandledCommands(context: Context, value: String) = prefs(context).edit().putString("cmd_handled", value).apply()
+    fun commandText(context: Context): String = prefs(context).getString("cmd_last_text", "").orEmpty()
+    fun setCommandText(context: Context, value: String) = prefs(context).edit().putString("cmd_last_text", value).apply()
+
     fun lastReportText(context: Context): String = prefs(context).getString("rep_last_text", "").orEmpty()
     fun setReportText(context: Context, text: String) = prefs(context).edit().putString("rep_last_text", text).apply()
 }
@@ -163,7 +182,7 @@ object ReportSender {
     }
 }
 
-/** What the phone tells the website about itself every 15 minutes. Contains no customer data. */
+/** What the phone tells the website about itself every few minutes (Status reports setting). Contains no customer data. */
 object Heartbeat {
     fun payload(context: Context): JSONObject {
         val app = context.applicationContext
@@ -187,10 +206,14 @@ object Heartbeat {
             .put("pilot_active", settings.pilotMobile.isNotBlank())
             .put("pending_reports", ReportTracker.pendingCount(app))
             .put("clock_offset_s", app.getSharedPreferences("gateway", Context.MODE_PRIVATE).getLong("api_clock_offset", 0L))
+            .put("heartbeat_minutes", StatusStore.intervalMinutes(app))
+            .put("summary_enabled", SummaryStore.load(app).enabled)
+            .put("upload_logs", StatusStore.uploadLogs(app))
         if (lastRun > 0) {
             o.put("last_run_at", lastRun / 1000)
             o.put("last_run", ReminderStore.lastRun(app).take(200))
         }
+        SummaryStore.lastRun(app).takeIf { it.isNotBlank() }?.let { o.put("last_summary", it.take(200)) }
         if (settings.enabled) o.put("next_reminder_at", ReminderScheduler.nextOccurrence(settings.minuteOfDay, System.currentTimeMillis()) / 1000)
         return o
     }
@@ -214,6 +237,17 @@ object Heartbeat {
         if (!ok && changed) GatewayLog.append(app, "Heartbeat failed: $text")
         if (ok && changed) GatewayLog.append(app, "Heartbeat reaching the website again")
         if (ok && ReportTracker.pendingCount(app) > 0) ReportSender.flush(app) // a good moment to clear the backlog
+        if (ok) {
+            // The reply is also how the website asks for a job. Do it, then send the log so it includes what just happened.
+            try { CommandRunner.handle(app, CommandLogic.parse(r.json)) } catch (e: Exception) { GatewayLog.append(app, "Website request crashed: ${e.javaClass.simpleName}") }
+            try {
+                val up = LogUploader.upload(app)
+                if (up != null) {
+                    if (up.startsWith("Log upload failed") && StatusStore.lastLogUploadText(app) != up) GatewayLog.append(app, up)
+                    StatusStore.setLogUploadText(app, up)
+                }
+            } catch (_: Exception) {}
+        }
         return text
     }
 }
@@ -223,7 +257,8 @@ private fun keyExists(): Boolean = try { GatewayKeys.exists() } catch (_: Except
 object HeartbeatScheduler {
     const val ACTION = "au.com.boomy.smsgateway.HEARTBEAT"
     private const val CODE = 7101
-    const val INTERVAL_MS = 15L * 60 * 1000
+    /** The configured gap between heartbeats. */
+    fun intervalMs(context: Context): Long = StatusStore.intervalMinutes(context) * 60_000L
 
     private fun pending(context: Context): PendingIntent = PendingIntent.getBroadcast(
         context, CODE,
@@ -235,20 +270,20 @@ object HeartbeatScheduler {
         StatusStore.enabled(context) && ReminderStore.load(context).serverUrl.isNotBlank() && keyExists()
 
     /** Schedules the next heartbeat, or cancels the chain when reporting is off or not set up. */
-    fun arm(context: Context, inMs: Long = INTERVAL_MS) {
+    fun arm(context: Context, inMs: Long? = null) {
         val app = context.applicationContext
         if (configured(app)) {
-            Scheduler.setAlarm(app, System.currentTimeMillis() + inMs, pending(app))
+            Scheduler.setAlarm(app, System.currentTimeMillis() + (inMs ?: intervalMs(app)), pending(app))
         } else {
             app.getSystemService(AlarmManager::class.java)?.cancel(pending(app))
         }
     }
 
     /** Sends one now in the background if the last one is older than [olderThanMs]. */
-    fun sendIfStale(context: Context, olderThanMs: Long = 10L * 60 * 1000) {
+    fun sendIfStale(context: Context, olderThanMs: Long? = null) {
         val app = context.applicationContext
         if (!configured(app)) return
-        if (System.currentTimeMillis() - StatusStore.lastHeartbeatAt(app) < olderThanMs) return
+        if (System.currentTimeMillis() - StatusStore.lastHeartbeatAt(app) < (olderThanMs ?: intervalMs(app))) return
         Thread { Heartbeat.send(app) }.start()
     }
 }
